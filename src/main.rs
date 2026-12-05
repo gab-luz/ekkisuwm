@@ -102,6 +102,7 @@ atom_manager! {
         _NET_WORKAREA,
         _NET_DESKTOP_GEOMETRY,
         UTF8_STRING,
+        I3_SOCKET_PATH,
         _NET_WM_STATE_MODAL,
         _NET_WM_STATE_STICKY,
         _GTK_FRAME_EXTENTS,
@@ -361,6 +362,8 @@ struct Wm {
     cfg_watch: RawFd,
     /// Per-frame item buffer, reused across frames.
     items: Vec<Item>,
+    /// Set by `dispatch` when it does not know the dispatcher.
+    unknown_dispatcher: bool,
     look: Look,
     comp: Option<Compositor>,
     want_comp: bool,
@@ -465,6 +468,9 @@ fn main() -> AnyResult {
         libc::signal(libc::SIGCHLD, libc::SIG_IGN);
     }
 
+    if cfg_path.is_none() {
+        write_first_config();
+    }
     let mut cfg = Config::load(cfg_path.as_deref());
     if let Some(ms) = anim_ms {
         // Legacy flag: one duration for the workspace slide.
@@ -524,6 +530,7 @@ fn main() -> AnyResult {
         cfg_checked: now,
         cfg_watch: -1,
         items: Vec::new(),
+        unknown_dispatcher: false,
         look,
         comp: None,
         want_comp,
@@ -588,6 +595,26 @@ Config: ~/.config/ekkisuwm/ekkisuwm.conf, Hyprland syntax, reloaded on save.
 
 fn idle_slide(ws: u32, now: Instant) -> WsSlide {
     WsSlide { from: ws, to: ws, t: Anim::fixed(1.0), started: now, frames: 0, logged: true }
+}
+
+/// Like Hyprland: on the first run, write the defaults to
+/// `~/.config/ekkisuwm/ekkisuwm.conf` so there is a file to edit.
+fn write_first_config() {
+    let path = Config::default_path();
+    if path.exists() {
+        return;
+    }
+    let header = "# ekkisuwm configuration (Hyprland syntax), written on first run.\n\
+                  # Saved changes apply at once. Validate: ekkisuwm --check-config\n\
+                  # Change at runtime: ekkisuctl keyword general:gaps_out 20\n\n";
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(&path, format!("{header}{}", config::DEFAULT_CONFIG)));
+    match written {
+        Ok(()) => eprintln!("ekkisuwm: wrote default config to {}", path.display()),
+        Err(error) => eprintln!("ekkisuwm: could not write {}: {error}", path.display()),
+    }
 }
 
 fn cfg_files(path: &Option<PathBuf>, sources: &[PathBuf]) -> Vec<PathBuf> {
@@ -904,6 +931,7 @@ impl Wm {
         self.set_root_cursor();
         self.set_ewmh_support()?;
         self.create_check_window()?;
+        self.advertise_ipc();
         self.detect_numlock();
         self.grab_bindings();
         self.watch_config();
@@ -977,6 +1005,16 @@ impl Wm {
             }
         }
         Ok(())
+    }
+
+    /// Let i3 clients find the socket the way they find i3's: the
+    /// `I3_SOCKET_PATH` root property (i3-msg, bars) and `$I3SOCK` in
+    /// everything we start.
+    fn advertise_ipc(&self) {
+        let Some(ipc) = &self.ipc else { return };
+        let path = ipc.path.to_string_lossy().into_owned();
+        let _ = self.conn.change_property8(PropMode::REPLACE, self.root, self.atoms.I3_SOCKET_PATH, self.atoms.UTF8_STRING, path.as_bytes());
+        std::env::set_var("I3SOCK", &path);
     }
 
     fn set_ewmh_support(&self) -> AnyResult {
@@ -1264,6 +1302,11 @@ impl Wm {
         }
         eprintln!("ekkisuwm: config reloaded ({} binds)", cfg.binds.len());
         self.cfg = cfg;
+        self.apply_config();
+    }
+
+    /// Make the running state follow `self.cfg`.
+    fn apply_config(&mut self) {
         self.look = Look::from(&self.cfg);
         self.grab_bindings();
         self.apply_comp_settings();
@@ -3470,7 +3513,10 @@ impl Wm {
                 self.running = false;
             }
             "pseudo" | "pin" | "layoutmsg" => {}
-            other => eprintln!("ekkisuwm: unknown dispatcher {other}"),
+            other => {
+                eprintln!("ekkisuwm: unknown dispatcher {other}");
+                self.unknown_dispatcher = true;
+            }
         }
         self.dirty = true;
     }
@@ -3567,7 +3613,17 @@ impl Wm {
                 self.running = false;
             }
             Command::Reload => self.reload_config(),
-            Command::Dispatch(name, arg) => self.dispatch(&name, &arg),
+            Command::Dispatch(name, arg) => {
+                self.unknown_dispatcher = false;
+                self.dispatch(&name, &arg);
+                if self.unknown_dispatcher {
+                    return Err(format!("unknown dispatcher: {name}"));
+                }
+            }
+            Command::Keyword(key, value) => {
+                self.cfg.keyword(&key, &value)?;
+                self.apply_config();
+            }
             Command::Noop => {}
             Command::Unknown(raw) => return Err(format!("unknown command: {raw}")),
         }

@@ -49,6 +49,9 @@ pub struct Config {
     pub unknown: Vec<String>,
     pub errors: Vec<String>,
     pub sources: Vec<PathBuf>,
+    /// Every key the window manager has looked up: the keys it understands.
+    /// `keyword` uses it to reject typos.
+    pub read_keys: std::cell::RefCell<std::collections::HashSet<String>>,
 }
 
 pub const MOD_SHIFT: u16 = 1;
@@ -155,6 +158,7 @@ impl Config {
             unknown: Vec::new(),
             errors: Vec::new(),
             sources: Vec::new(),
+            read_keys: Default::default(),
         }
     }
 
@@ -183,6 +187,28 @@ impl Config {
             cfg.parse_text(DEFAULT_CONFIG, &mut vars, Path::new("."));
         }
         cfg
+    }
+
+    /// One `key = value` applied on top of the running config, like
+    /// `hyprctl keyword`. Gone on the next reload, as in Hyprland.
+    pub fn keyword(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let (errors, unknown) = (self.errors.len(), self.unknown.len());
+        let previous = self.values.get(key).cloned();
+        let mut vars = HashMap::new();
+        self.statement(&format!("{key} = {value}"), &[], &mut vars, Path::new("."), 0, 0);
+        // A plain value the WM never reads and no config set is a typo.
+        if previous.is_none() && self.values.contains_key(key) && !self.read_keys.borrow().contains(key) {
+            self.values.remove(key);
+            return Err(format!("unknown keyword {key}"));
+        }
+        if self.errors.len() > errors {
+            return Err(self.errors.split_off(errors).join("; "));
+        }
+        if self.unknown.len() > unknown {
+            self.unknown.truncate(unknown);
+            return Err(format!("unknown keyword {key}"));
+        }
+        Ok(())
     }
 
     pub fn parse_str(text: &str) -> Config {
@@ -355,6 +381,7 @@ impl Config {
     // -- typed getters ----------------------------------------------------
 
     pub fn str(&self, key: &str) -> Option<&str> {
+        self.read_keys.borrow_mut().insert(key.to_string());
         self.values.get(key).map(String::as_str)
     }
 
@@ -509,6 +536,25 @@ pub fn pattern_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyword_changes_known_keys_and_rejects_typos() {
+        let mut cfg = Config::parse_str(DEFAULT_CONFIG);
+        let _ = cfg.int("general:gaps_out", 20); // the WM reads it at startup
+        let _ = cfg.int("ekkisu:not_in_defaults", 0);
+
+        assert!(cfg.keyword("general:gaps_out", "42").is_ok());
+        assert_eq!(cfg.int("general:gaps_out", 0), 42);
+        // Read by the WM but absent from the file: still a valid key.
+        assert!(cfg.keyword("ekkisu:not_in_defaults", "1").is_ok());
+
+        assert!(cfg.keyword("general:gapz_out", "1").is_err());
+        assert!(cfg.str("general:gapz_out").is_none());
+
+        let binds = cfg.binds.len();
+        assert!(cfg.keyword("bind", "SUPER, F9, exec, true").is_ok());
+        assert_eq!(cfg.binds.len(), binds + 1);
+    }
 
     const SAMPLE: &str = r#"
 $mainMod = SUPER

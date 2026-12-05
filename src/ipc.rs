@@ -88,6 +88,8 @@ pub enum Command {
     Reload,
     /// Any Hyprland dispatcher by name, with its argument string.
     Dispatch(String, String),
+    /// `keyword <key> <value>`: change one config value at runtime.
+    Keyword(String, String),
     Noop,
     Unknown(String),
 }
@@ -108,6 +110,13 @@ pub struct Handle {
 /// `wake` is the write end of the event loop's self-pipe: every forwarded
 /// message also writes one byte so a blocked `poll(2)` returns immediately.
 pub fn start(path: &Path, wake: i32, tx: Sender<Inbound>) -> io::Result<Handle> {
+    // `$XDG_RUNTIME_DIR/i3` exists only if i3 ran in this login before.
+    if let Some(dir) = path.parent() {
+        if !dir.exists() {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+    }
     if path.exists() {
         // A stale socket from a previous run under our private runtime dir.
         let _ = std::fs::remove_file(path);
@@ -218,7 +227,7 @@ pub fn version_json() -> String {
         "major": 4,
         "minor": 24,
         "patch": 0,
-        "human_readable": "4.24 (ekkisuwm)",
+        "human_readable": format!("4.24 (ekkisuwm {})", env!("CARGO_PKG_VERSION")),
         "loaded_config_file_name": "x11-session/i3/config",
     })
     .to_string()
@@ -455,6 +464,10 @@ fn parse_one(text: &str) -> Command {
             words.get(2..).map(|rest| rest.join(" ")).unwrap_or_default(),
         ),
         "exit" => Command::Exit,
+        "keyword" => match words.get(1) {
+            Some(key) => Command::Keyword(key.to_string(), words[2..].join(" ")),
+            None => Command::Unknown(rest.to_string()),
+        },
         "reduced-motion" | "set-reduced-motion" => Command::ToggleReducedMotion,
         other => Command::Unknown(other.to_string()),
     }
