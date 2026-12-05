@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256">
+  <title>Ekkisuland</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#24233a"/>
+      <stop offset="1" stop-color="#0f0f17"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.44" r="0.55">
+      <stop offset="0" stop-color="#7f7bff" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#7f7bff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="mauve" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c2c1ff"/>
+      <stop offset="1" stop-color="#f5b2e0"/>
+    </linearGradient>
+    <linearGradient id="border" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#33ccff"/>
+      <stop offset="1" stop-color="#00ff99"/>
+    </linearGradient>
+    <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <filter id="blur" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="7"/></filter>
+    <filter id="shadow" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="9"/>
+      <feOffset dy="6"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.55"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <!-- the two tiles of the X -->
+    <rect id="tile" x="-28" y="-88" width="56" height="176" rx="16"/>
+    <rect id="half-a" x="-28" y="-88" width="56" height="76" rx="14"/>
+    <rect id="half-b" x="-28" y="12" width="56" height="76" rx="14"/>
+    <clipPath id="front"><use href="#tile" transform="translate(128 120) rotate(45)"/></clipPath>
+    <clipPath id="squircle"><rect x="8" y="8" width="240" height="240" rx="62"/></clipPath>
+  </defs>
+
+  <!-- app-icon squircle -->
+  <rect x="8" y="8" width="240" height="240" rx="62" fill="url(#bg)"/>
+  <g clip-path="url(#squircle)">
+    <rect width="256" height="256" fill="url(#glow)"/>
+    <!-- workspace grid hint -->
+    <g stroke="#ffffff" stroke-opacity="0.045" stroke-width="1">
+      <path d="M8 88H248M8 168H248M88 8V248M168 8V248"/>
+    </g>
+  </g>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="61.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+
+  <!-- back tile: solid, Caelestia primary -> tertiary -->
+  <g filter="url(#shadow)">
+    <g transform="translate(128 120) rotate(-45)" fill="url(#mauve)">
+      <use href="#half-a"/><use href="#half-b"/>
+    </g>
+  </g>
+
+  <!-- front tile: frosted glass blurring what is behind it -->
+  <g filter="url(#shadow)">
+    <use href="#tile" transform="translate(128 120) rotate(45)" fill="#15151f" fill-opacity="0.55"/>
+  </g>
+  <g clip-path="url(#front)">
+    <g transform="translate(128 120) rotate(-45)" fill="url(#mauve)" filter="url(#blur)" opacity="0.9">
+      <use href="#half-a"/><use href="#half-b"/>
+    </g>
+    <use href="#tile" transform="translate(128 120) rotate(45)" fill="url(#glass)"/>
+  </g>
+  <!-- active border: ekkisuwm's default gradient at 45deg -->
+  <use href="#tile" transform="translate(128 120) rotate(45)" fill="none" stroke="url(#border)" stroke-width="5"/>
+
+  <!-- workspace indicator: active pill + two workspaces -->
+  <g transform="translate(128 226)">
+    <rect x="-22" y="-4" width="24" height="8" rx="4" fill="url(#border)"/>
+    <circle cx="11" cy="0" r="4" fill="#c2c1ff" fill-opacity="0.55"/>
+    <circle cx="23" cy="0" r="4" fill="#c2c1ff" fill-opacity="0.3"/>
+  </g>
+</svg>

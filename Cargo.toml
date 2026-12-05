@@ -1,0 +1,23 @@
+[package]
+name = "ekkisuwm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Hyprland-class tiling window manager and compositor for X11 and XLibre (Ekkisuland)"
+license = "AGPL-3.0-or-later"
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+# x11rb is the X11 protocol implementation used for every request in this WM.
+x11rb = { version = "0.14", default-features = false, features = ["allow-unsafe-code", "xinerama"] }
+serde_json = "1.0"
+# poll(2) and pipe2(2): the event loop waits on the X connection and a wakeup
+# pipe for the i3 IPC thread, so it blocks completely when nothing animates.
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "abort"
