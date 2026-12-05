@@ -6,4 +6,5 @@ Exec=ekkisuwm
 TryExec=ekkisuwm
 Icon=ekkisuwm
 DesktopNames=Ekkisuland
+X-LightDM-DesktopName=Ekkisuland
 Keywords=tiling;wm;compositor;hyprland;

@@ -107,7 +107,7 @@ An honest map of where ekkisuwm stands against Hyprland. ✅ done · 🟡 partia
 | Rounding, borders, shadows, blur, dim | ✅ | |
 | Window groups (tabbed) | ⏳ | |
 | `monitor =` keyword | ⏳ | outputs come from Xinerama / RandR today |
-| `hyprctl` | 🟡 | i3 IPC with `dispatch <name> <arg>` and `reload` |
+| `hyprctl` | ✅ | `ekkisuctl`: dispatch, keyword, reload, clients, workspaces, monitors, `-j` |
 | Plugins, gestures, layer rules | ⏳ | |
 | Fullscreen game fast path | ✅ | unredirect + bypass hint |
 
@@ -178,14 +178,22 @@ exec ekkisuwm
 startx ~/.xinitrc-ekkisu -- :2 vt3
 ```
 
-Or a display-manager entry, `/usr/share/xsessions/ekkisuwm.desktop`:
+**From your login screen** (SDDM, LightDM, GDM, …): the `.deb` adds two
+sessions to the session menu, next to i3 or Plasma:
 
-```ini
-[Desktop Entry]
-Name=Ekkisuland (X11)
-Exec=ekkisuwm
-Type=Application
-```
+- **Ekkisuland (ekkisuwm)**: the full experience.
+- **Ekkisuland (ekkisuwm, safe mode)**: `--no-compositor`, no effects. Use it
+  if the screen stays black or flickers with your GPU driver.
+
+Installing changes nothing else: your current session stays the default
+(the `x-window-manager` alternative is registered at the lowest priority).
+To leave, press `Super+Shift+E`; you are back at the login screen. If the
+screen is unusable, `Ctrl+Alt+F3`, log in, and run `pkill -x ekkisuwm`.
+The session log is in `~/.local/share/sddm/xorg-session.log` (SDDM) or
+`~/.xsession-errors` (LightDM).
+
+From source, install the entries yourself:
+`sudo install -Dm644 packaging/ekkisuwm*.desktop -t /usr/share/xsessions/`.
 
 The full Ekkisuland desktop (Slint bar, daemon, one bar per monitor) has its
 own session script, `x11-session/bin/ekkisuland-x11`, in the Ekkisuland repo.
@@ -199,15 +207,13 @@ own session script, `x11-session/bin/ekkisuland-x11`, in the Ekkisuland repo.
 | `--verbose` | log keys, manage/unmanage, frame timings |
 | `--print-default-config` | print the built-in config |
 | `--check-config` | validate and exit |
+| `--version` | print the version and exit |
 
 ## ⚙️ Configure
 
-`~/.config/ekkisuwm/ekkisuwm.conf` — start from the defaults:
-
-```sh
-mkdir -p ~/.config/ekkisuwm
-ekkisuwm --print-default-config > ~/.config/ekkisuwm/ekkisuwm.conf
-```
+`~/.config/ekkisuwm/ekkisuwm.conf`. Like Hyprland, ekkisuwm writes the
+defaults there on its first run, so there is always a file to edit; saved
+changes apply at once. (`ekkisuwm --print-default-config` prints them.)
 
 Most of a `hyprland.conf` pastes straight in:
 
@@ -260,6 +266,25 @@ Ekkisuland-specific options live under `ekkisu { }`:
 
 A user config **replaces** the default binds and rules, and keeps every
 default value it does not set.
+
+### `ekkisuctl` (like `hyprctl`)
+
+Control the running session from a terminal or a script:
+
+```sh
+ekkisuctl dispatch workspace 3          # any dispatcher a bind can use
+ekkisuctl dispatch exec kitty
+ekkisuctl keyword general:gaps_out 30    # until the next reload, as in Hyprland
+ekkisuctl keyword decoration:rounding 0
+ekkisuctl reload
+ekkisuctl clients                        # also: activewindow, workspaces,
+ekkisuctl -j activewindow                #   activeworkspace, monitors, version
+ekkisuctl --batch "dispatch workspace 2 ; keyword general:gaps_in 2"
+```
+
+A typo is an error, not a silent no-op: `ekkisuctl keyword general:gapz_out 1`
+answers `unknown keyword`. It speaks i3 IPC, so `i3-msg` works too; the
+socket is published in `$I3SOCK` and on the root window (`I3_SOCKET_PATH`).
 
 ## 🎮 Games
 

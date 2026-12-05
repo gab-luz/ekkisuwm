@@ -32,8 +32,10 @@ root=/build/pkg/$pkg
 doc=$root/usr/share/doc/ekkisuwm
 
 install -Dm755 target/release/ekkisuwm "$root/usr/bin/ekkisuwm"
-strip --strip-unneeded "$root/usr/bin/ekkisuwm"
+install -Dm755 target/release/ekkisuctl "$root/usr/bin/ekkisuctl"
+strip --strip-unneeded "$root/usr/bin/ekkisuwm" "$root/usr/bin/ekkisuctl"
 install -Dm644 packaging/ekkisuwm.desktop "$root/usr/share/xsessions/ekkisuwm.desktop"
+install -Dm644 packaging/ekkisuwm-safe.desktop "$root/usr/share/xsessions/ekkisuwm-safe.desktop"
 install -Dm644 assets/logo.svg "$root/usr/share/icons/hicolor/scalable/apps/ekkisuwm.svg"
 install -Dm644 assets/logo-512.png "$root/usr/share/icons/hicolor/512x512/apps/ekkisuwm.png"
 install -Dm644 packaging/debian/copyright "$doc/copyright"
@@ -79,8 +81,11 @@ CONTROL
 cat > "$root/DEBIAN/postinst" <<'POSTINST'
 #!/bin/sh
 set -e
+# Priority 10: below i3 (20) and every other WM, so installing ekkisuwm never
+# changes the system's default window manager. It is only an option, picked
+# from the login screen's session menu.
 if [ "$1" = configure ]; then
-    update-alternatives --install /usr/bin/x-window-manager x-window-manager /usr/bin/ekkisuwm 40
+    update-alternatives --install /usr/bin/x-window-manager x-window-manager /usr/bin/ekkisuwm 10
 fi
 POSTINST
 cat > "$root/DEBIAN/prerm" <<'PRERM'
@@ -94,9 +99,13 @@ chmod 755 "$root/DEBIAN/postinst" "$root/DEBIAN/prerm"
 
 mkdir -p /out
 dpkg-deb --root-owner-group -Zxz --build "$root" "/out/$pkg.deb"
-cp target/release/ekkisuwm "/out/ekkisuwm-$version-linux-$arch"
-strip --strip-unneeded "/out/ekkisuwm-$version-linux-$arch"
+# Plain binaries for other distributions, in one tarball.
+tarball=ekkisuwm-$version-linux-$arch.tar.gz
+mkdir -p "/build/tar/ekkisuwm-$version"
+cp "$root/usr/bin/ekkisuwm" "$root/usr/bin/ekkisuctl" packaging/ekkisuwm.desktop \
+   packaging/ekkisuwm-safe.desktop ekkisuwm.conf LICENSE README.md "/build/tar/ekkisuwm-$version/"
+tar -C /build/tar --owner=0 --group=0 --sort=name -czf "/out/$tarball" "ekkisuwm-$version"
 cd /out
-sha256sum "$pkg.deb" "ekkisuwm-$version-linux-$arch" > "SHA256SUMS-$version-$arch"
-chown "$uid:$gid" "$pkg.deb" "ekkisuwm-$version-linux-$arch" "SHA256SUMS-$version-$arch"
+sha256sum "$pkg.deb" "$tarball" > "SHA256SUMS-$version-$arch"
+chown "$uid:$gid" "$pkg.deb" "$tarball" "SHA256SUMS-$version-$arch"
 dpkg-deb --info "$pkg.deb" | sed -n '/Package:/,/Homepage:/p'

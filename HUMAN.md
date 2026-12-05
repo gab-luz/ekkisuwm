@@ -45,15 +45,16 @@ normal desktop on the first console keeps running.
 
 ## Making it yours
 
-Your settings live in `~/.config/ekkisuwm/ekkisuwm.conf`. Get a starting copy
-with:
+Your settings live in `~/.config/ekkisuwm/ekkisuwm.conf`.
 
-```sh
-ekkisuwm --print-default-config > ~/.config/ekkisuwm/ekkisuwm.conf
-```
+ekkisuwm writes this file with the defaults the first time it starts. Save
+the file and ekkisuwm picks up the change at once. If something looks wrong,
+`ekkisuwm --check-config` points at the line.
 
-Save the file and ekkisuwm picks up the change within a second. If something
-looks wrong, `ekkisuwm --check-config` points at the line. If you've used
+To try a value without editing the file, use `ekkisuctl` (the `hyprctl` of
+ekkisuwm): `ekkisuctl keyword general:gaps_out 30`. It lasts until the next
+reload. `ekkisuctl clients` lists your windows, `ekkisuctl --help` shows the
+rest. If you've used
 Hyprland, your `general`, `decoration`, `animations`, `bind` and
 `windowrulev2` lines will mostly just work.
 

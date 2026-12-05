@@ -32,7 +32,7 @@ for target in docker.io/library/debian:bookworm docker.io/library/debian:trixie 
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq >/dev/null
         apt-get install -y -qq --no-install-recommends "/dist/$(basename "$1")" >/dev/null 2>&1
-        v=$(ekkisuwm --version)
+        v="$(ekkisuwm --version), $(ekkisuctl version | head -1)"
         c=$(ekkisuwm --check-config --config /usr/share/doc/ekkisuwm/examples/ekkisuwm.conf)
         alt=$(update-alternatives --query x-window-manager | grep -c "^Alternative: /usr/bin/ekkisuwm")
         echo "$v | $c | alternative=$alt | systemd-installed=$(dpkg -l systemd 2>/dev/null | grep -c ^ii || true)"

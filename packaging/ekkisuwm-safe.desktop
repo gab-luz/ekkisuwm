@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ekkisuland (ekkisuwm, safe mode)
+Comment=ekkisuwm without its compositor: no effects, for troubleshooting graphics
+Exec=ekkisuwm --no-compositor
+TryExec=ekkisuwm
+Icon=ekkisuwm
+DesktopNames=Ekkisuland
+X-LightDM-DesktopName=Ekkisuland
+Keywords=tiling;wm;safe;

@@ -37,8 +37,11 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 - [ ] **P1** Bind flags: `binde` (repeat), `bindl` (works when locked),
       `bindr` (on release), `bindn` (non-consuming), `unbind`, submaps
       (`submap = resize`).
-- [ ] **P1** `ekkictl`, a `hyprctl`-like CLI: `dispatch`, `keyword`, `reload`,
-      `clients`, `monitors`, `workspaces`, `activewindow`, `getoption`, `-j`.
+- [x] **P1** `ekkisuctl`, a `hyprctl`-like CLI: `dispatch`, `keyword`,
+      `reload`, `clients`, `monitors`, `workspaces`, `activewindow`,
+      `activeworkspace`, `version`, `--batch`, `-j`.
+- [ ] **P2** `ekkisuctl getoption`, `binds`, `layers`, `splash`; shell
+      completions.
 - [ ] **P1** Event socket like Hyprland's `socket2` (`openwindow`,
       `closewindow`, `workspace`, `activewindow`, `fullscreen`, …), next to
       the i3 `SUBSCRIBE` events.
