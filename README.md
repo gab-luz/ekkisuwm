@@ -115,6 +115,28 @@ The full roadmap (features, app and driver compatibility, performance) is in **[
 
 ## 📦 Install
 
+### Debian and Devuan (prebuilt)
+
+One `.deb` covers **Debian 12 "bookworm"**, **Debian 13 "trixie"**,
+**Devuan 5 "daedalus"** and **Devuan 6 "excalibur"** (amd64). It has no
+systemd dependency, registers ekkisuwm as an `x-window-manager` alternative,
+and adds an *Ekkisuland (ekkisuwm)* session to your display manager.
+
+```sh
+sudo apt install ./ekkisuwm_0.1.0-1_amd64.deb
+```
+
+Releases will carry the `.deb`, a plain `ekkisuwm-<version>-linux-amd64`
+binary and `SHA256SUMS`. To build them yourself in a clean Debian 12
+container (needs Docker):
+
+```sh
+scripts/package-deb.sh          # writes dist/
+scripts/package-deb.sh --test   # also installs and runs it on all four distros
+```
+
+### From source
+
 Requirements: Rust 1.85+, a C11 compiler, and the X11/GL development headers.
 
 ```sh

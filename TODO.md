@@ -61,12 +61,13 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 - [ ] **P1** Window groups (tabbed) with a drawn group bar:
       `togglegroup`, `changegroupactive`, `moveintogroup`, `moveoutofgroup`.
 - [ ] **P1** `pin` (sticky across workspaces), `_NET_WM_STATE_STICKY`.
-- [ ] **P1** Minimize/iconify: handle `WM_CHANGE_STATE` (IconicState) and
+- [x] **P1** Minimize/iconify: handle `WM_CHANGE_STATE` (IconicState) and
       `_NET_WM_STATE_HIDDEN` requests. Hyprland has no minimize, but X11 apps
       and games ask for it. Park the window and restore on activate.
-- [ ] **P1** `_NET_WM_STATE_ABOVE`, `_BELOW`, `_MAXIMIZED_VERT/HORZ` requests
-      from clients (the atoms are declared but not acted on).
-- [ ] **P1** Modal dialogs (`_NET_WM_STATE_MODAL`): stay above their parent,
+- [x] **P1** `_NET_WM_STATE_ABOVE`, `_MAXIMIZED_VERT/HORZ` requests from
+      clients, and windows that start maximized.
+- [ ] **P2** `_NET_WM_STATE_BELOW` (keep under other floats).
+- [x] **P1** Modal dialogs (`_NET_WM_STATE_MODAL`): stay above their parent,
       follow it across workspaces, centred on it, not on the output.
 - [ ] **P2** Master layout options: `new_status`, `orientation`,
       `swapwithmaster`, `addmaster`/`removemaster`.
@@ -120,11 +121,12 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 
 ### Apps
 
-- [ ] **P0** GTK client-side decorations: read `_GTK_FRAME_EXTENTS` and tile
+- [x] **P0** GTK client-side decorations: read `_GTK_FRAME_EXTENTS` and tile
       the *visible* rect, not the shadow margin; skip our rounding/shadow when
       the client draws its own.
-- [ ] **P0** Java/AWT: set `_JAVA_AWT_WM_NONREPARENTING=1` in the session
-      environment (we do not reparent); test JetBrains IDEs and their popups.
+- [x] **P0** Java/AWT: set `_JAVA_AWT_WM_NONREPARENTING=1` in the session
+      environment (we do not reparent).
+- [ ] **P1** Test JetBrains IDEs and their popups.
 - [ ] **P1** Chromium/Electron (Discord, VS Code, Slack): CSD, transparency,
       fullscreen video, screen sharing.
 - [ ] **P1** Firefox: PiP floats and stays on top, fullscreen video, popups.
@@ -176,16 +178,20 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 
 ### Rendering
 
-- [ ] **P0** Partial repaint: track damage regions, use `GLX_EXT_buffer_age`
-      and scissor. Today every frame redraws the whole screen.
-- [ ] **P0** Occlusion culling: skip windows fully covered by opaque ones,
-      and skip blur where nothing translucent is on top.
-- [ ] **P1** Blur cache: recompute only when the content behind a translucent
-      window changes; blur only the regions behind translucent windows.
+- [x] **P0** Partial repaint: damage from window content, geometry, item
+      changes and stacking; scissored redraw into the persistent scene FBO
+      (so buffer age is not needed); no swap at all when nothing changed.
+      `EKC_NO_PARTIAL=1` turns it off; `forcerendererreload` repaints all.
+- [x] **P0** Occlusion culling: skip windows (and the wallpaper) fully
+      covered by an opaque window within the damaged area.
+- [x] **P1** Blur cache for tiles (`blur:new_optimizations`, `blur:xray`):
+      tiled glass samples a blurred wallpaper rebuilt only when it changes.
+- [ ] **P2** Live blur for floats: blur only damaged regions instead of
+      growing the damage to the whole blurred area.
 - [ ] **P1** Shadows as a cached 9-slice texture per (radius, range, power)
       instead of per-pixel SDF math every frame.
 - [ ] **P1** Shader variants per mode instead of one shader with branches.
-- [ ] **P1** `item_for` in `compositor.c` is a linear search per window
+- [x] **P1** `item_for` in `compositor.c` is a linear search per window
       (O(windows × items)): sort the items by xid, or pass indices.
 - [ ] **P2** EGL + DRI3/dmabuf import (zero-copy) instead of GLX TFP on Mesa.
 - [ ] **P2** Per-output render targets on multi-monitor setups.
@@ -204,21 +210,21 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 
 - [ ] **P1** Pipeline property requests in `adopt` (send all cookies, then
       read replies) instead of one round trip per property.
-- [ ] **P1** Cache the keyboard mapping: `keycode_for` fetches the full
+- [x] **P1** Cache the keyboard mapping: `keycode_for` fetches the full
       mapping for every bind on every grab.
-- [ ] **P1** Reuse the per-frame `Vec<Item>` instead of allocating each frame.
+- [x] **P1** Reuse the per-frame `Vec<Item>` instead of allocating each frame.
 - [ ] **P2** Coalesce damage and configure events per frame.
 
 ### Power
 
-- [ ] **P1** True zero wakeups when idle: replace the 1 s config `mtime`
+- [x] **P1** True zero wakeups when idle: replace the 1 s config `mtime`
       poll with `inotify` (today `poll(2)` times out every second).
 - [ ] **P2** Drop to the slowest refresh / stop rendering when the screen
       is blanked (DPMS off) or locked.
 
 ## 4. Quality, testing and packaging
 
-- [ ] **P0** CI on GitHub Actions: `cargo build`, `cargo test`,
+- [x] **P0** CI on GitHub Actions: `cargo build`, `cargo test`,
       `cargo clippy -D warnings`, C built with `-Werror`.
 - [ ] **P1** Headless end-to-end tests in CI (Xvfb hosting Xephyr, llvmpipe),
       with the acceptance scenes moved into this repo.
@@ -227,7 +233,10 @@ Xephyr runs llvmpipe in a window, so none of these have been measured yet.
 - [ ] **P1** Fuzz the config parser (`cargo fuzz`).
 - [ ] **P1** Split `src/main.rs` (≈3200 lines) into modules: `manage`,
       `focus`, `workspace`, `input`, `draw`, `ewmh`.
-- [ ] **P2** Packages: AUR `PKGBUILD`, `.deb`, Nix flake; a man page
+- [x] **P1** Prebuilt `.deb` for Debian 12/13 and Devuan 5/6
+      (`scripts/package-deb.sh`, tested by installing in each).
+- [ ] **P1** Release workflow: build the `.deb` on a tag and attach it.
+- [ ] **P2** Packages: AUR `PKGBUILD`, Nix flake; a man page
       (`ekkisuwm(1)`, `ekkisuwm.conf(5)`); shell completions.
 - [ ] **P2** Real screenshots and a short demo video in the README (from a
       real session, not Xephyr).

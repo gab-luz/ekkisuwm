@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ekkisuland (ekkisuwm)
+Comment=Hyprland-class tiling window manager and compositor for X11 and XLibre
+Exec=ekkisuwm
+TryExec=ekkisuwm
+Icon=ekkisuwm
+DesktopNames=Ekkisuland
+Keywords=tiling;wm;compositor;hyprland;
