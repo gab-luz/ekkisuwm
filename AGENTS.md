@@ -72,8 +72,19 @@ observed in Xephyr when it is visible (screenshots with `import -window root`).
 - Every key/button grab is repeated for Lock and NumLock (`lock_variants`).
   On `MappingNotify`, regrab **only if** bound keycodes changed
   (`keymap_changed`); an unconditional ungrab/regrab loses chords.
-- Unmaps are taken from root `SubstructureNotify` only; the WM never unmaps
-  clients, so any unmap of a managed client means it withdrew.
+- Unmaps are taken from root `SubstructureNotify` only. The WM unmaps a
+  client only to minimize it, and counts that in `expected_unmaps`; any other
+  unmap of a managed client means it withdrew.
+- **Partial repaint:** the compositor redraws only damaged boxes. Anything
+  new that changes pixels must reach the damage: through an `ekc_item` field
+  (items are compared byte for byte), `content_dmg`, `C.acc`, or `C.full` /
+  `ekc_damage_all()` for global state (wallpaper, colours, blur settings).
+  Check a visual change by comparing a screenshot with one taken after
+  `dispatch forcerendererreload`: they must be identical.
+- The compositor's window order must follow X's. When a `ConfigureNotify`
+  names a sibling it does not track (its own selection owner, say),
+  `restack` asks the server (`position_from_server`); never fall back to the
+  bottom.
 - Keep the log line format
   `motion slide {from}->{to} output={n} frames={n} elapsed_ms={n} reduced={bool}`:
   the Ekkisuland acceptance suite parses it.

@@ -58,7 +58,7 @@ pub const MOD_SUPER: u16 = 64;
 
 pub fn parse_mods(text: &str) -> u16 {
     let mut mods = 0;
-    for word in text.split(|c: char| c == ' ' || c == '_' || c == '&' || c == '+').filter(|w| !w.is_empty()) {
+    for word in text.split([' ', '_', '&', '+']).filter(|w| !w.is_empty()) {
         mods |= match word.to_ascii_uppercase().as_str() {
             "SUPER" | "WIN" | "LOGO" | "MOD4" | "META" => MOD_SUPER,
             "SHIFT" => MOD_SHIFT,
@@ -239,7 +239,7 @@ impl Config {
                         continue;
                     }
                 }
-                let (statement, rest) = match line.find(|c| c == ';' || c == '}') {
+                let (statement, rest) = match line.find([';', '}']) {
                     Some(i) if line.as_bytes()[i] == b';' => (line[..i].to_string(), line[i + 1..].trim().to_string()),
                     Some(i) => (line[..i].to_string(), line[i..].trim().to_string()),
                     None => (line.clone(), String::new()),

@@ -148,7 +148,7 @@ impl Anim {
     }
 
     /// Animate from an explicit start value (window open / close).
-    pub fn from_to(&mut self, from: f32, to: f32, spec: &Spec, now: Instant) {
+    pub fn animate_from(&mut self, from: f32, to: f32, spec: &Spec, now: Instant) {
         *self = Anim { from, to, start: now, dur: spec.duration(), curve: spec.curve };
     }
 

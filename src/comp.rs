@@ -55,6 +55,8 @@ extern "C" {
     fn ekc_suspend(on: c_int);
     fn ekc_suspended() -> c_int;
     fn ekc_vsync() -> c_int;
+    fn ekc_damage_all();
+    fn ekc_stats(frames: *mut std::os::raw::c_long, mean_area: *mut f64);
 }
 
 /// The running compositor. At most one exists (the C side is a singleton).
@@ -105,6 +107,17 @@ impl Compositor {
     }
     pub fn vsync(&self) -> bool {
         unsafe { ekc_vsync() != 0 }
+    }
+    /// Repaint everything on the next frame.
+    pub fn damage_all(&self) {
+        unsafe { ekc_damage_all() }
+    }
+    /// (frames that reached the GPU, mean fraction of the screen redrawn)
+    pub fn stats(&self) -> (i64, f64) {
+        let mut frames: std::os::raw::c_long = 0;
+        let mut area = 0.0;
+        unsafe { ekc_stats(&mut frames, &mut area) };
+        (frames as i64, area)
     }
 }
 

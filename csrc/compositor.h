@@ -25,7 +25,8 @@ typedef struct {
     uint32_t shadow_color;       /* ARGB */
     float shadow_dx, shadow_dy;
     float dim;                   /* 0..1 darken */
-    int32_t blur;                /* blur what is behind translucent windows */
+    int32_t blur;                /* 0 none; 1 live blur of what is behind; 2 blurred
+                                    background only (cached; Hyprland new_optimizations) */
     int32_t hidden;              /* do not draw at all */
     int32_t opaque;              /* ignore the window's alpha channel */
     float clip_x, clip_y, clip_w, clip_h; /* scissor; clip_w <= 0: none */
@@ -60,5 +61,9 @@ void ekc_suspend(int on);
 int ekc_suspended(void);
 /* Vsync availability: 1 if a swap-interval extension was enabled. */
 int ekc_vsync(void);
+/* Repaint the whole screen on the next frame (Hyprland: forcerendererreload). */
+void ekc_damage_all(void);
+/* Frames that reached the GPU and the mean fraction of the screen redrawn. */
+void ekc_stats(long *frames, double *mean_area);
 
 #endif

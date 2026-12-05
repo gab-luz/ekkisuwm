@@ -102,6 +102,10 @@ atom_manager! {
         _NET_WORKAREA,
         _NET_DESKTOP_GEOMETRY,
         UTF8_STRING,
+        _NET_WM_STATE_MODAL,
+        _NET_WM_STATE_STICKY,
+        _GTK_FRAME_EXTENTS,
+        _GTK_EDGE_CONSTRAINTS,
     }
 }
 
@@ -138,6 +142,11 @@ struct Look {
     shadow_power: f32,
     shadow_color: u32,
     blur: bool,
+    /// Hyprland `blur:new_optimizations`: tiled windows blur a cached
+    /// background instead of sampling live content behind them.
+    blur_new_opt: bool,
+    /// Hyprland `blur:xray`: floating windows use the cached background too.
+    blur_xray: bool,
     master: bool,
     preserve_split: bool,
     mfact: f32,
@@ -167,6 +176,8 @@ impl Look {
             shadow_power: cfg.int("decoration:shadow:render_power", 3) as f32,
             shadow_color: cfg.color("decoration:shadow:color", cfg.color("decoration:col.shadow", 0xee1a1a1a)),
             blur: cfg.bool("decoration:blur:enabled", true),
+            blur_new_opt: cfg.bool("decoration:blur:new_optimizations", true),
+            blur_xray: cfg.bool("decoration:blur:xray", false),
             master: cfg.str("general:layout").map(|l| l.trim() == "master").unwrap_or(false),
             preserve_split: cfg.bool("dwindle:preserve_split", true),
             mfact: cfg.float("master:mfact", 0.55),
@@ -259,6 +270,51 @@ struct Client {
     bypass: u32,
     input_hint: bool,
     take_focus: bool,
+    /// `_GTK_FRAME_EXTENTS` (left, right, top, bottom): the client-side
+    /// shadow margin around what the user sees as the window.
+    csd: Frame,
+    /// Last `_GTK_EDGE_CONSTRAINTS` written (tiled edges), to avoid churn.
+    edges: Option<u32>,
+    /// Iconified (ICCCM IconicState): unmapped by us until restored.
+    minimized: bool,
+    /// Unmaps we caused; their UnmapNotify is not a withdrawal.
+    expected_unmaps: u32,
+    above: bool,
+    modal: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Frame {
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+}
+
+impl Frame {
+    fn is_empty(self) -> bool {
+        self == Frame::default()
+    }
+    /// The window rect for a visible rect.
+    fn grow(self, r: Rect) -> Rect {
+        Rect { x: r.x - self.left, y: r.y - self.top, w: r.w + self.left + self.right, h: r.h + self.top + self.bottom }
+    }
+    /// The visible rect for a window rect.
+    fn shrink(self, r: Rect) -> Rect {
+        Rect {
+            x: r.x + self.left,
+            y: r.y + self.top,
+            w: (r.w - self.left - self.right).max(1),
+            h: (r.h - self.top - self.bottom).max(1),
+        }
+    }
+}
+
+impl Client {
+    /// What the user sees as the window (without a CSD shadow margin).
+    fn visible(&self) -> Rect {
+        self.csd.shrink(self.layout)
+    }
 }
 
 /// A window that is gone but still fading out.
@@ -298,8 +354,13 @@ struct Wm {
 
     cfg: Config,
     cfg_path: Option<PathBuf>,
-    cfg_mtime: Option<SystemTime>,
+    /// Modification times of the config and every file it sources.
+    cfg_mtime: Vec<Option<SystemTime>>,
     cfg_checked: Instant,
+    /// inotify on the directories holding the config files; -1 means poll.
+    cfg_watch: RawFd,
+    /// Per-frame item buffer, reused across frames.
+    items: Vec<Item>,
     look: Look,
     comp: Option<Compositor>,
     want_comp: bool,
@@ -355,6 +416,7 @@ fn main() -> AnyResult {
     let mut verbose = false;
     let mut want_comp = true;
     let mut cfg_path: Option<PathBuf> = None;
+    let mut check_config = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -369,16 +431,11 @@ fn main() -> AnyResult {
                 print!("{}", config::DEFAULT_CONFIG);
                 return Ok(());
             }
-            "--check-config" => {
-                let cfg = Config::load(cfg_path.as_deref());
-                for error in &cfg.errors {
-                    eprintln!("error: {error}");
-                }
-                for key in &cfg.unknown {
-                    eprintln!("note: unknown keyword {key} (ignored)");
-                }
-                println!("{} binds, {} mouse binds, {} rules, {} errors", cfg.binds.len(), cfg.mouse_binds.len(), cfg.rules.len(), cfg.errors.len());
-                std::process::exit(if cfg.errors.is_empty() { 0 } else { 1 });
+            // Acted on after all arguments, so `--config` may come either side.
+            "--check-config" => check_config = true,
+            "--version" | "-V" => {
+                println!("ekkisuwm {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
             }
             "--help" | "-h" => {
                 print!("{USAGE}");
@@ -389,6 +446,18 @@ fn main() -> AnyResult {
                 std::process::exit(2);
             }
         }
+    }
+
+    if check_config {
+        let cfg = Config::load(cfg_path.as_deref());
+        for error in &cfg.errors {
+            eprintln!("error: {error}");
+        }
+        for key in &cfg.unknown {
+            eprintln!("note: unknown keyword {key} (ignored)");
+        }
+        println!("{} binds, {} mouse binds, {} rules, {} errors", cfg.binds.len(), cfg.mouse_binds.len(), cfg.rules.len(), cfg.errors.len());
+        std::process::exit(if cfg.errors.is_empty() { 0 } else { 1 });
     }
 
     // Children are never waited for: let the kernel reap them.
@@ -441,7 +510,7 @@ fn main() -> AnyResult {
             None
         }
     };
-    let cfg_mtime = cfg_mtime(&cfg_path);
+    let cfg_mtime = cfg_stamp(&cfg_path, &cfg.sources);
 
     let mut wm = Wm {
         conn,
@@ -453,6 +522,8 @@ fn main() -> AnyResult {
         cfg_path,
         cfg_mtime,
         cfg_checked: now,
+        cfg_watch: -1,
+        items: Vec::new(),
         look,
         comp: None,
         want_comp,
@@ -510,7 +581,7 @@ const USAGE: &str = r#"ekkisuwm — Ekkisuland X11 window manager and compositor
 
 ekkisuwm [--config PATH] [--no-compositor] [--reduced-motion]
          [--i3-socket PATH] [--animation-ms N] [--verbose]
-ekkisuwm --print-default-config | --check-config [--config PATH]
+ekkisuwm --print-default-config | --check-config [--config PATH] | --version
 
 Config: ~/.config/ekkisuwm/ekkisuwm.conf, Hyprland syntax, reloaded on save.
 "#;
@@ -519,9 +590,17 @@ fn idle_slide(ws: u32, now: Instant) -> WsSlide {
     WsSlide { from: ws, to: ws, t: Anim::fixed(1.0), started: now, frames: 0, logged: true }
 }
 
-fn cfg_mtime(path: &Option<PathBuf>) -> Option<SystemTime> {
-    let p = path.clone().unwrap_or_else(Config::default_path);
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+fn cfg_files(path: &Option<PathBuf>, sources: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files = vec![path.clone().unwrap_or_else(Config::default_path)];
+    files.extend(sources.iter().cloned());
+    files
+}
+
+fn cfg_stamp(path: &Option<PathBuf>, sources: &[PathBuf]) -> Vec<Option<SystemTime>> {
+    cfg_files(path, sources)
+        .iter()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect()
 }
 
 fn default_socket_path() -> PathBuf {
@@ -652,6 +731,32 @@ fn button_for(name: &str) -> Option<u8> {
     })
 }
 
+/// A snapshot of the server's keysym table.
+struct KeyMap {
+    min: u8,
+    per: usize,
+    syms: Vec<u32>,
+}
+
+impl KeyMap {
+    fn keycode(&self, keysym: u32) -> Option<u8> {
+        let rows = || self.syms.chunks(self.per).enumerate();
+        rows()
+            .find(|(_, row)| row.first() == Some(&keysym))
+            // Shifted symbols (e.g. `plus`) live in a later column.
+            .or_else(|| rows().find(|(_, row)| row.contains(&keysym)))
+            .map(|(index, _)| self.min + index as u8)
+    }
+
+    /// Raw keycodes (`code:NN`) need no map.
+    fn lookup(map: Option<&KeyMap>, keysym: u32) -> Option<u8> {
+        if keysym & KEYCODE_FLAG != 0 {
+            return u8::try_from(keysym & 0xffff).ok();
+        }
+        map?.keycode(keysym)
+    }
+}
+
 fn lerpf(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -714,25 +819,41 @@ impl Wm {
             } else if self.redraw && can_draw {
                 0
             } else {
-                IDLE_MS
+                self.idle_timeout(now)
             };
             let comp_fd = self.comp.as_ref().map(|c| c.fd()).unwrap_or(-1);
+            // poll(2) skips entries whose fd is negative.
             let mut pfds = [
                 libc::pollfd { fd: x_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: self.read_fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: comp_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: self.cfg_watch, events: libc::POLLIN, revents: 0 },
             ];
-            let count = if comp_fd >= 0 { 3 } else { 2 };
             unsafe {
-                libc::poll(pfds.as_mut_ptr(), count, timeout);
+                libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
             }
             if pfds[1].revents & libc::POLLIN != 0 {
                 let mut scratch = [0u8; 256];
                 while unsafe { libc::read(self.read_fd, scratch.as_mut_ptr() as *mut libc::c_void, scratch.len()) } > 0 {}
             }
+            if pfds[3].revents & libc::POLLIN != 0 {
+                self.config_event();
+            }
         }
         self.log_frame_stats();
         Ok(())
+    }
+
+    /// How long to sleep with nothing animating: until the unredirect delay
+    /// runs out, or forever when inotify tells us about config changes.
+    fn idle_timeout(&self, now: Instant) -> i32 {
+        let mut timeout = if self.cfg_watch >= 0 { -1 } else { IDLE_MS };
+        let suspended = self.comp.as_ref().map(|c| c.suspended()).unwrap_or(true);
+        if let (Some(since), false) = (self.suspend_since, suspended) {
+            let left = UNREDIRECT_DELAY.saturating_sub(now.duration_since(since)).as_millis() as i32 + 1;
+            timeout = if timeout < 0 { left } else { timeout.min(left) };
+        }
+        timeout
     }
 
     fn pump(&mut self) {
@@ -785,6 +906,7 @@ impl Wm {
         self.create_check_window()?;
         self.detect_numlock();
         self.grab_bindings();
+        self.watch_config();
 
         if self.want_comp {
             match Compositor::start() {
@@ -802,6 +924,11 @@ impl Wm {
         self.refresh_struts();
         self.relayout_all(false);
         self.focus_workspace(self.ws);
+        // We do not reparent; without this Java/AWT apps draw grey or
+        // misplace popups. A config `env =` line still wins.
+        if std::env::var_os("_JAVA_AWT_WM_NONREPARENTING").is_none() {
+            std::env::set_var("_JAVA_AWT_WM_NONREPARENTING", "1");
+        }
         for (key, value) in self.cfg.env.clone() {
             std::env::set_var(key, value);
         }
@@ -882,6 +1009,12 @@ impl Wm {
             a._NET_WORKAREA,
             a._NET_DESKTOP_GEOMETRY,
             a.UTF8_STRING,
+            a._GTK_FRAME_EXTENTS,
+            a._GTK_EDGE_CONSTRAINTS,
+            a._NET_WM_STATE_ABOVE,
+            a._NET_WM_STATE_MAXIMIZED_VERT,
+            a._NET_WM_STATE_MAXIMIZED_HORZ,
+            a._NET_WM_STATE_MODAL,
         ];
         self.conn.change_property32(PropMode::REPLACE, self.root, a._NET_SUPPORTED, AtomEnum::ATOM, &supported)?;
         Ok(())
@@ -940,38 +1073,32 @@ impl Wm {
         state & !(u16::from(ModMask::LOCK) | self.numlock) & 0x00ff
     }
 
-    fn keycode_for(&self, keysym: u32) -> Option<u8> {
-        if keysym & KEYCODE_FLAG != 0 {
-            return u8::try_from(keysym & 0xffff).ok();
-        }
+    /// The whole keyboard mapping, fetched in one round trip.
+    fn keymap(&self) -> Option<KeyMap> {
         let setup = self.conn.setup();
         let min = setup.min_keycode;
         let count = setup.max_keycode - min + 1;
         let mapping = self.conn.get_keyboard_mapping(min, count).ok()?.reply().ok()?;
-        let per = mapping.keysyms_per_keycode.max(1) as usize;
-        for (index, chunk) in mapping.keysyms.chunks(per).enumerate() {
-            if chunk.first() == Some(&keysym) {
-                return Some(min + index as u8);
-            }
+        Some(KeyMap { min, per: mapping.keysyms_per_keycode.max(1) as usize, syms: mapping.keysyms })
+    }
+
+    fn keycode_for(&self, keysym: u32) -> Option<u8> {
+        if keysym & KEYCODE_FLAG != 0 {
+            return u8::try_from(keysym & 0xffff).ok();
         }
-        // Shifted symbols (e.g. `plus`) live in the second column.
-        for (index, chunk) in mapping.keysyms.chunks(per).enumerate() {
-            if chunk.contains(&keysym) {
-                return Some(min + index as u8);
-            }
-        }
-        None
+        self.keymap()?.keycode(keysym)
     }
 
     /// Keyboard binds resolved to keycodes for the current keymap.
     fn resolve_keys(&self) -> Vec<KeyBind> {
         let mut keys = Vec::new();
+        let map = self.keymap();
         for (index, bind) in self.cfg.binds.iter().enumerate() {
             if button_for(&bind.key).is_some() {
                 continue;
             }
             let Some(keysym) = keysym_for(&bind.key) else { continue };
-            let Some(keycode) = self.keycode_for(keysym) else { continue };
+            let Some(keycode) = KeyMap::lookup(map.as_ref(), keysym) else { continue };
             keys.push(KeyBind { keycode, mods: bind.mods, index });
         }
         keys
@@ -998,6 +1125,7 @@ impl Wm {
         self.keys.clear();
         let variants = self.lock_variants();
         let binds = self.cfg.binds.clone();
+        let map = self.keymap();
         for (index, bind) in binds.iter().enumerate() {
             if let Some(button) = button_for(&bind.key) {
                 for extra in &variants {
@@ -1019,7 +1147,7 @@ impl Wm {
                 eprintln!("ekkisuwm: unknown key {:?} in bind", bind.key);
                 continue;
             };
-            let Some(keycode) = self.keycode_for(keysym) else { continue };
+            let Some(keycode) = KeyMap::lookup(map.as_ref(), keysym) else { continue };
             for extra in &variants {
                 let _ = self.conn.grab_key(true, self.root, ModMask::from(bind.mods | extra), keycode, GrabMode::ASYNC, GrabMode::ASYNC);
             }
@@ -1069,16 +1197,64 @@ impl Wm {
 
     // -- config -------------------------------------------------------------
 
+    /// Without inotify, look at the files' mtimes once a second.
     fn maybe_reload_config(&mut self) {
-        if self.cfg_checked.elapsed() < Duration::from_secs(1) {
+        if self.cfg_watch >= 0 || self.cfg_checked.elapsed() < Duration::from_secs(1) {
             return;
         }
         self.cfg_checked = Instant::now();
-        let mtime = cfg_mtime(&self.cfg_path);
-        if mtime != self.cfg_mtime {
-            self.cfg_mtime = mtime;
+        self.reload_if_changed();
+    }
+
+    fn reload_if_changed(&mut self) {
+        let stamp = cfg_stamp(&self.cfg_path, &self.cfg.sources);
+        if stamp != self.cfg_mtime {
             self.reload_config();
+            // Sources may have changed: stamp and watch the new set.
+            self.cfg_mtime = cfg_stamp(&self.cfg_path, &self.cfg.sources);
+            self.watch_config();
         }
+    }
+
+    /// Watch the directories that hold the config files. Directories, not
+    /// files, because editors save by writing a new file and renaming it.
+    fn watch_config(&mut self) {
+        if self.cfg_watch >= 0 {
+            unsafe { libc::close(self.cfg_watch) };
+            self.cfg_watch = -1;
+        }
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return;
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for file in cfg_files(&self.cfg_path, &self.cfg.sources) {
+            if let Some(dir) = file.parent() {
+                let dir = if dir.as_os_str().is_empty() { PathBuf::from(".") } else { dir.to_path_buf() };
+                if !dirs.contains(&dir) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_DELETE | libc::IN_ATTRIB;
+        let mut watched = 0;
+        for dir in &dirs {
+            let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()) else { continue };
+            if unsafe { libc::inotify_add_watch(fd, c.as_ptr(), mask) } >= 0 {
+                watched += 1;
+            }
+        }
+        if watched == 0 {
+            unsafe { libc::close(fd) };
+            return;
+        }
+        self.cfg_watch = fd;
+    }
+
+    fn config_event(&mut self) {
+        let mut buf = [0u8; 4096];
+        while unsafe { libc::read(self.cfg_watch, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) } > 0 {}
+        self.reload_if_changed();
     }
 
     fn reload_config(&mut self) {
@@ -1196,6 +1372,16 @@ impl Wm {
         Rect { x, y, w: g.width as i32, h: g.height as i32 }
     }
 
+    fn frame_extents(&self, window: Window) -> Frame {
+        let v = self.prop_u32(window, self.atoms._GTK_FRAME_EXTENTS);
+        if v.len() < 4 {
+            return Frame::default();
+        }
+        // Clamp: a broken client must not push a window off its tile.
+        let c = |x: u32| (x as i32).clamp(0, 200);
+        Frame { left: c(v[0]), right: c(v[1]), top: c(v[2]), bottom: c(v[3]) }
+    }
+
     fn set_cardinal(&self, window: Window, property: Atom, values: &[u32]) {
         let _ = self.conn.change_property32(PropMode::REPLACE, window, property, AtomEnum::CARDINAL, values);
     }
@@ -1211,6 +1397,16 @@ impl Wm {
         }
         if c.urgent {
             atoms.push(self.atoms._NET_WM_STATE_DEMANDS_ATTENTION);
+        }
+        if c.maximized {
+            atoms.push(self.atoms._NET_WM_STATE_MAXIMIZED_VERT);
+            atoms.push(self.atoms._NET_WM_STATE_MAXIMIZED_HORZ);
+        }
+        if c.above {
+            atoms.push(self.atoms._NET_WM_STATE_ABOVE);
+        }
+        if c.modal {
+            atoms.push(self.atoms._NET_WM_STATE_MODAL);
         }
         let _ = self.conn.change_property32(PropMode::REPLACE, c.win, self.atoms._NET_WM_STATE, AtomEnum::ATOM, &atoms);
     }
@@ -1288,10 +1484,16 @@ impl Wm {
         let mut floating = transient.is_some() || dialog || self.fixed_size(window);
         let (input_hint, take_focus, urgent) = self.focus_model(window);
         let bypass = self.prop_u32(window, self.atoms._NET_WM_BYPASS_COMPOSITOR).first().copied().unwrap_or(0);
+        let csd = self.frame_extents(window);
+        let states = self.prop_u32(window, self.atoms._NET_WM_STATE);
+        let above = states.contains(&self.atoms._NET_WM_STATE_ABOVE);
+        let modal = states.contains(&self.atoms._NET_WM_STATE_MODAL);
+        let start_maximized = states.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_VERT)
+            && states.contains(&self.atoms._NET_WM_STATE_MAXIMIZED_HORZ);
 
         // A window that maps exactly over an output (borderless "fake
         // fullscreen", common with Wine/Proton and SDL) is fullscreen.
-        if !fullscreen && self.outputs.iter().any(|o| *o == geometry) {
+        if !fullscreen && self.outputs.contains(&geometry) {
             fullscreen = true;
         }
 
@@ -1372,7 +1574,16 @@ impl Wm {
             placed.h = h;
         }
         if floating {
-            placed = self.center_floating(placed, ws);
+            placed = match transient.and_then(|p| self.clients.iter().find(|c| c.win == p)) {
+                // Dialogs open centred on their parent, like every other WM.
+                Some(parent) => {
+                    let pr = parent.visible();
+                    let w = placed.w.max(120);
+                    let h = placed.h.max(60);
+                    Rect { x: pr.x + (pr.w - w) / 2, y: pr.y + (pr.h - h) / 2, w, h }
+                }
+                None => self.center_floating(placed, ws),
+            };
             // `center` wins over `move`; floats are centred by default.
             if let Some((x, y)) = move_rule.filter(|_| !center) {
                 placed.x = x;
@@ -1406,6 +1617,12 @@ impl Wm {
             bypass,
             input_hint,
             take_focus,
+            csd,
+            edges: None,
+            minimized: false,
+            expected_unmaps: 0,
+            above,
+            modal,
         });
         let index = self.clients.len() - 1;
         self.ws_max = self.ws_max.max(if ws < SPECIAL_BASE { ws } else { 1 });
@@ -1427,7 +1644,11 @@ impl Wm {
         self.set_click_grab(window, false);
         if fullscreen {
             self.set_fullscreen(index, true);
+        } else if start_maximized {
+            self.clients[index].maximized = true;
+            self.relayout(ws, false);
         }
+        self.write_net_state(index);
         self.restack();
         if focus && shown {
             self.focus_id(id);
@@ -1488,10 +1709,10 @@ impl Wm {
         }
         let item = self.item_for(index, now);
         let mut alpha = Anim::fixed(item.alpha);
-        alpha.from_to(item.alpha, 0.0, &fade, now);
+        alpha.animate_from(item.alpha, 0.0, &fade, now);
         let mut scale = Anim::fixed(1.0);
         if let Some(s) = out_spec.popin_scale() {
-            scale.from_to(1.0, s, &out_spec, now);
+            scale.animate_from(1.0, s, &out_spec, now);
         }
         let v = c.vis.value(now);
         self.ghosts.push(Ghost {
@@ -1527,6 +1748,9 @@ impl Wm {
 
     /// Is this client's workspace on screen (or arriving)?
     fn shown(&self, index: usize) -> bool {
+        if self.clients[index].minimized {
+            return false;
+        }
         let ws = self.clients[index].ws;
         if Self::is_special(ws) {
             return self.special == Some(ws);
@@ -1641,7 +1865,7 @@ impl Wm {
         let ids: Vec<u32> = self
             .clients
             .iter()
-            .filter(|c| c.ws == ws && !c.floating && !c.fullscreen && !c.maximized)
+            .filter(|c| c.ws == ws && !c.floating && !c.fullscreen && !c.maximized && !c.minimized)
             .map(|c| c.id)
             .collect();
         let gap = self.look.gaps_in * 2;
@@ -1683,16 +1907,32 @@ impl Wm {
             let target = if c.fullscreen {
                 full
             } else if c.maximized {
-                maxed.inset(border)
+                if c.csd.is_empty() { maxed.inset(border) } else { c.csd.grow(maxed) }
             } else if c.floating {
                 c.float_geom.unwrap_or(c.layout)
             } else if let Some((_, tile)) = tiles.iter().find(|(id, _)| *id == c.id) {
-                let b = if c.fx.no_border { 0 } else { border };
-                tile.inset(b)
+                if !c.csd.is_empty() {
+                    // The visible part of a CSD window fills the tile; its
+                    // shadow margin hangs over the gap.
+                    c.csd.grow(*tile)
+                } else {
+                    let b = if c.fx.no_border { 0 } else { border };
+                    tile.inset(b)
+                }
             } else {
                 c.layout
             };
             c.layout = target;
+            let tiled = !c.floating && !c.fullscreen;
+            if c.edges != Some(tiled as u32) {
+                c.edges = Some(tiled as u32);
+                // GTK drops its shadow and rounded corners on tiled edges
+                // (bits: top/right/bottom/left tiled = 1, 4, 16, 64).
+                let bits: u32 = if tiled { 1 | 4 | 16 | 64 } else { 0 };
+                let window = c.win;
+                let _ = self.conn.change_property32(PropMode::REPLACE, window, self.atoms._GTK_EDGE_CONSTRAINTS, AtomEnum::CARDINAL, &[bits]);
+            }
+            let c = &mut self.clients[index];
             if dragging == Some(c.id) || !animate || c.pending_open.is_some() {
                 c.vis.snap(target.f());
             } else {
@@ -1767,8 +2007,9 @@ impl Wm {
             .filter(|(i, c)| shown[*i] && c.floating && !c.fullscreen && !Self::is_special(c.ws))
             .map(|(_, c)| c)
             .collect();
-        // The focused float on top of the other floats.
-        floats.sort_by_key(|c| Some(c.id) == focus);
+        // Bottom to top: plain floats, dialogs (above their parents), the
+        // focused float, then `_NET_WM_STATE_ABOVE` windows.
+        floats.sort_by_key(|c| (c.above, c.transient.is_some() || c.modal, Some(c.id) == focus));
         order.extend(floats.iter().map(|c| c.win));
         order.extend(self.docks.iter().copied());
         order.extend(
@@ -1810,13 +2051,13 @@ impl Wm {
             if ready || now.duration_since(since) > OPEN_WAIT {
                 let c = &mut self.clients[index];
                 c.pending_open = None;
-                c.alpha.from_to(0.0, 1.0, &fade_in, now);
+                c.alpha.animate_from(0.0, 1.0, &fade_in, now);
                 if let Some(s) = win_in.popin_scale() {
-                    c.scale.from_to(s, 1.0, &win_in, now);
+                    c.scale.animate_from(s, 1.0, &win_in, now);
                 } else if win_in.style_word() == "slide" {
                     // Slide in from below.
                     let r = c.layout.f();
-                    c.vis.y.from_to(r.1 + r.3 * 0.3, r.1, &win_in, now);
+                    c.vis.y.animate_from(r.1 + r.3 * 0.3, r.1, &win_in, now);
                 }
                 self.redraw = true;
             }
@@ -1919,7 +2160,9 @@ impl Wm {
         item.w = w;
         item.h = h;
         let t = c.border_t.value(now).clamp(0.0, 1.0);
-        let bare = c.fullscreen || c.fx.game;
+        // Fullscreen, games, and CSD windows that draw their own shadow and
+        // corners get no decorations from us.
+        let bare = c.fullscreen || c.fx.game || !c.csd.is_empty();
         let (op_active, op_inactive) = c.fx.opacity.unwrap_or((self.look.active_opacity, self.look.inactive_opacity));
         item.alpha = (c.alpha.value(now) * ws_alpha * lerpf(op_inactive, op_active, t)).clamp(0.0, 1.0);
         item.radius = if bare { 0.0 } else { c.fx.rounding.unwrap_or(self.look.rounding) };
@@ -1934,7 +2177,13 @@ impl Wm {
             item.shadow_power = self.look.shadow_power;
             item.shadow_color = self.look.shadow_color;
         }
-        item.blur = (!bare && !c.fx.no_blur && self.look.blur) as i32;
+        item.blur = if bare || c.fx.no_blur || !self.look.blur {
+            0
+        } else if self.look.blur_new_opt && (!c.floating || self.look.blur_xray) && !Self::is_special(c.ws) {
+            2 // cached background blur: tiles only ever have the wallpaper behind them
+        } else {
+            1 // live blur of whatever is behind
+        };
         item.opaque = c.fx.game as i32;
         let mut dim = c.dim.value(now);
         if !Self::is_special(c.ws) && self.special_anim.value(now) > 0.0 && self.ws_output(c.ws) == self.ws_output(self.ws) {
@@ -1954,7 +2203,9 @@ impl Wm {
     }
 
     fn render(&mut self, now: Instant) {
-        let mut items: Vec<Item> = (0..self.clients.len()).map(|i| self.item_for(i, now)).collect();
+        let mut items = std::mem::take(&mut self.items);
+        items.clear();
+        items.extend((0..self.clients.len()).map(|i| self.item_for(i, now)));
         for g in &self.ghosts {
             let Some((dx, dy, ws_alpha)) = self.ws_visual(g.ws, now).or(Some((0.0, 0.0, 1.0))) else { continue };
             let s = g.scale.value(now);
@@ -1978,9 +2229,14 @@ impl Wm {
                 ..Default::default()
             });
         }
-        let Some(comp) = &self.comp else { return };
+        let Some(comp) = &self.comp else {
+            self.items = items;
+            return;
+        };
         let started = Instant::now();
         let cpu_us = comp.frame(&items);
+        // Keep the buffer: no allocation per frame once it has grown.
+        self.items = items;
         self.last_frame_cost = started.elapsed();
         self.last_frame = Instant::now();
         self.redraw = false;
@@ -1999,9 +2255,12 @@ impl Wm {
 
     fn log_frame_stats(&self) {
         if self.frame_count > 0 {
+            let (gpu_frames, area) = self.comp.as_ref().map(|c| c.stats()).unwrap_or((0, 0.0));
             eprintln!(
-                "ekkisuwm: frames={} avg_render_us={} max_render_us={}",
+                "ekkisuwm: frames={} drawn={} mean_redraw={:.1}% avg_render_us={} max_render_us={}",
                 self.frame_count,
+                gpu_frames,
+                area * 100.0,
                 self.frame_us_total / self.frame_count as i64,
                 self.frame_us_max
             );
@@ -2017,11 +2276,11 @@ impl Wm {
             && self.ghosts.is_empty()
             && self.special.is_none()
             && !self.animating(now)
-            && self.focus.and_then(|id| self.clients.iter().position(|c| c.id == id)).map_or(false, |i| {
+            && self.focus.and_then(|id| self.clients.iter().position(|c| c.id == id)).is_some_and(|i| {
                 let c = &self.clients[i];
                 let out = self.outputs[self.ws_output(c.ws)];
                 self.shown(i)
-                    && (c.fullscreen || c.layout == out)
+                    && (c.fullscreen || c.visible() == out)
                     && c.bypass != 2
                     && (c.bypass == 1 || c.fx.game || !comp.argb(c.win))
             });
@@ -2062,7 +2321,15 @@ impl Wm {
     // -- focus --------------------------------------------------------------
 
     fn focus_id(&mut self, id: u32) {
-        let Some(index) = self.clients.iter().position(|client| client.id == id) else { return };
+        let Some(mut index) = self.clients.iter().position(|client| client.id == id) else { return };
+        // A window with an open modal dialog hands focus to the dialog.
+        let parent = self.clients[index].win;
+        if let Some(dialog) = (0..self.clients.len())
+            .find(|i| self.clients[*i].modal && self.clients[*i].transient == Some(parent) && self.shown(*i))
+        {
+            index = dialog;
+        }
+        let id = self.clients[index].id;
         let now = Instant::now();
         let previous = self.focus;
         let border = self.spec(|a| &a.border);
@@ -2163,14 +2430,14 @@ impl Wm {
     /// The nearest shown client in a direction from the focused one.
     fn neighbour(&self, dir: &str) -> Option<usize> {
         let index = self.focus.and_then(|id| self.clients.iter().position(|c| c.id == id))?;
-        let me = self.clients[index].layout;
+        let me = self.clients[index].visible();
         let (mx, my) = me.center();
         let mut best: Option<(i64, usize)> = None;
         for (i, c) in self.clients.iter().enumerate() {
             if i == index || !self.shown(i) {
                 continue;
             }
-            let r = c.layout;
+            let r = c.visible();
             let (cx, cy) = r.center();
             let (ok, primary, secondary) = match dir {
                 "l" | "left" => (r.right() <= me.x + 2, (mx - cx) as i64, (my - cy).abs() as i64),
@@ -2183,7 +2450,7 @@ impl Wm {
                 continue;
             }
             let score = primary + 2 * secondary;
-            if best.map_or(true, |(s, _)| score < s) {
+            if best.is_none_or(|(s, _)| score < s) {
                 best = Some((score, i));
             }
         }
@@ -2218,12 +2485,12 @@ impl Wm {
         let new_slide = if mid_flight && target == current.from {
             // Reverse: continue from what is on screen.
             let mut anim = Anim::fixed(1.0 - t);
-            anim.from_to(1.0 - t, 1.0, &spec, now);
+            anim.animate_from(1.0 - t, 1.0, &spec, now);
             WsSlide { from: current.to, to: target, t: anim, started: now, frames: 0, logged: false }
         } else {
             let from = if mid_flight && t < 0.5 { current.from } else { current.to };
             let mut anim = Anim::fixed(0.0);
-            anim.from_to(0.0, 1.0, &spec, now);
+            anim.animate_from(0.0, 1.0, &spec, now);
             WsSlide { from, to: target, t: anim, started: now, frames: 0, logged: false }
         };
         let old_visible = current.to;
@@ -2326,6 +2593,16 @@ impl Wm {
         }
         self.clients[index].ws = target;
         self.set_cardinal(self.clients[index].win, self.atoms._NET_WM_DESKTOP, &[target.saturating_sub(1)]);
+        // Dialogs travel with their parent.
+        let parent = self.clients[index].win;
+        for i in 0..self.clients.len() {
+            if self.clients[i].transient == Some(parent) && self.clients[i].ws == old {
+                self.clients[i].ws = target;
+                let w = self.clients[i].win;
+                self.set_cardinal(w, self.atoms._NET_WM_DESKTOP, &[target.saturating_sub(1)]);
+                self.apply_real(i);
+            }
+        }
         if let Some(tree) = self.trees.get_mut(&old) {
             tree.remove(id);
         }
@@ -2385,6 +2662,79 @@ impl Wm {
         self.relayout(ws, true);
         self.restack();
         self.dirty = true;
+    }
+
+    /// Iconify: fade the window out and unmap it (ICCCM IconicState).
+    fn minimize(&mut self, index: usize) {
+        if self.clients[index].minimized {
+            return;
+        }
+        self.wake_compositor();
+        if self.shown(index) {
+            self.add_ghost(index);
+        }
+        let id = self.clients[index].id;
+        let window = self.clients[index].win;
+        let ws = self.clients[index].ws;
+        let c = &mut self.clients[index];
+        c.minimized = true;
+        c.expected_unmaps += 1;
+        let _ = self.conn.unmap_window(window);
+        let _ = self.conn.change_property32(PropMode::REPLACE, window, self.atoms.WM_STATE, self.atoms.WM_STATE, &[3, 0]);
+        self.relayout(ws, true);
+        if let Some(index) = self.clients.iter().position(|c| c.id == id) {
+            self.write_net_state(index);
+        }
+        if self.focus == Some(id) {
+            self.focus = None;
+            self.focus_workspace(self.ws);
+        }
+        self.restack();
+        self.dirty = true;
+        self.redraw = true;
+        if self.verbose {
+            eprintln!("minimize 0x{window:x}");
+        }
+    }
+
+    /// Bring a minimized window back on its workspace, focused.
+    fn restore(&mut self, id: u32) {
+        let Some(index) = self.clients.iter().position(|c| c.id == id) else { return };
+        if !self.clients[index].minimized {
+            return;
+        }
+        self.wake_compositor();
+        let window = self.clients[index].win;
+        let ws = self.clients[index].ws;
+        self.ghosts.retain(|g| g.win != window);
+        self.clients[index].minimized = false;
+        let _ = self.conn.change_property32(PropMode::REPLACE, window, self.atoms.WM_STATE, self.atoms.WM_STATE, &[1, 0]);
+        if !Self::is_special(ws) && ws != self.visible_on(self.ws_output(ws)) {
+            self.switch_workspace(ws);
+        } else if Self::is_special(ws) && self.special != Some(ws) {
+            let name = self.special_names.get((ws - SPECIAL_BASE) as usize).cloned().unwrap_or_default();
+            self.toggle_special(Some(&name));
+        }
+        self.relayout(ws, true);
+        if let Some(index) = self.clients.iter().position(|c| c.id == id) {
+            let rect = self.clients[index].layout;
+            let animate = !self.effective_reduced() && self.comp.is_some();
+            let c = &mut self.clients[index];
+            c.vis.snap(rect.f());
+            if animate {
+                c.alpha.snap(0.0);
+                c.pending_open = Some(Instant::now());
+            }
+            let _ = self.conn.map_window(window);
+            self.write_net_state(index);
+        }
+        self.focus_id(id);
+        self.restack();
+        self.dirty = true;
+        self.redraw = true;
+        if self.verbose {
+            eprintln!("restore 0x{window:x}");
+        }
     }
 
     fn close_focused(&mut self) {
@@ -2547,7 +2897,7 @@ impl Wm {
                 let target = self
                     .clients
                     .iter()
-                    .find(|c| c.id != drag.id && c.ws == ws && !c.floating && c.layout.contains(px, py))
+                    .find(|c| c.id != drag.id && c.ws == ws && !c.floating && c.visible().contains(px, py))
                     .map(|c| c.id);
                 self.clients[index].floating = false;
                 let area = self.work_area_at(self.ws_output(ws)).inset(self.look.gaps_out);
@@ -2592,8 +2942,14 @@ impl Wm {
                     self.relayout_all(true);
                 } else if self.is_desktop(window) {
                     let _ = self.conn.map_window(window);
-                } else if self.client_index(window).is_some() {
-                    let _ = self.conn.map_window(window);
+                } else if let Some(index) = self.client_index(window) {
+                    // A minimized client mapping itself again: restore it.
+                    if self.clients[index].minimized {
+                        let id = self.clients[index].id;
+                        self.restore(id);
+                    } else {
+                        let _ = self.conn.map_window(window);
+                    }
                 } else {
                     self.adopt(window, true)?;
                 }
@@ -2608,8 +2964,12 @@ impl Wm {
                     self.relayout_all(true);
                     return Ok(());
                 }
-                if self.client_index(window).is_some() {
-                    self.remove_client(window, true);
+                if let Some(index) = self.client_index(window) {
+                    if self.clients[index].expected_unmaps > 0 {
+                        self.clients[index].expected_unmaps -= 1;
+                    } else {
+                        self.remove_client(window, true);
+                    }
                 }
             }
             Event::DestroyNotify(event) => {
@@ -2729,7 +3089,7 @@ impl Wm {
         }
         // A request for exactly an output's rectangle is a game going
         // borderless-fullscreen.
-        if !c.fullscreen && (has(ConfigWindow::WIDTH) || has(ConfigWindow::HEIGHT)) && self.outputs.iter().any(|o| *o == want) {
+        if !c.fullscreen && (has(ConfigWindow::WIDTH) || has(ConfigWindow::HEIGHT)) && self.outputs.contains(&want) {
             self.set_fullscreen(index, true);
             return;
         }
@@ -2771,6 +3131,18 @@ impl Wm {
                     c.urgent = true;
                     self.write_net_state(index);
                     self.dirty = true;
+                }
+            } else if atom == self.atoms._GTK_FRAME_EXTENTS {
+                let csd = self.frame_extents(window);
+                let c = &mut self.clients[index];
+                if csd != c.csd {
+                    // Keep what the user sees where it is; only the margin moves.
+                    if let Some(g) = c.float_geom {
+                        c.float_geom = Some(csd.grow(c.csd.shrink(g)));
+                    }
+                    c.csd = csd;
+                    let ws = c.ws;
+                    self.relayout(ws, false);
                 }
             } else if atom == self.atoms._NET_WM_BYPASS_COMPOSITOR {
                 self.clients[index].bypass = self.prop_u32(window, atom).first().copied().unwrap_or(0);
@@ -2862,7 +3234,10 @@ impl Wm {
             if let Some(index) = index {
                 let id = self.clients[index].id;
                 let ws = self.clients[index].ws;
-                if self.shown(index) {
+                if self.clients[index].minimized {
+                    // A taskbar click, or a game un-minimizing itself.
+                    self.restore(id);
+                } else if self.shown(index) {
                     self.focus_id(id);
                 } else if data[0] == 2 && !Self::is_special(ws) {
                     // Pager / user request (source 2): go there.
@@ -2891,6 +3266,45 @@ impl Wm {
                 self.clients[index].urgent = data[0] != 0 && !focused;
                 self.write_net_state(index);
                 self.dirty = true;
+            }
+            // 0 = remove, 1 = add, 2 = toggle.
+            let want = |current: bool| match data[0] {
+                0 => false,
+                1 => true,
+                _ => !current,
+            };
+            let has = |atom: Atom| data[1] == atom || data[2] == atom;
+            if has(a._NET_WM_STATE_ABOVE) {
+                self.clients[index].above = want(self.clients[index].above);
+                self.write_net_state(index);
+                self.restack();
+            }
+            if has(a._NET_WM_STATE_MAXIMIZED_VERT) || has(a._NET_WM_STATE_MAXIMIZED_HORZ) {
+                let on = want(self.clients[index].maximized);
+                if on != self.clients[index].maximized && !self.clients[index].fullscreen {
+                    self.wake_compositor();
+                    self.clients[index].maximized = on;
+                    self.write_net_state(index);
+                    let ws = self.clients[index].ws;
+                    self.relayout(ws, true);
+                }
+            }
+            if has(a._NET_WM_STATE_MODAL) {
+                self.clients[index].modal = want(self.clients[index].modal);
+                self.write_net_state(index);
+            }
+            if has(a._NET_WM_STATE_HIDDEN) {
+                if want(self.clients[index].minimized) {
+                    self.minimize(index);
+                } else if self.clients[index].minimized {
+                    let id = self.clients[index].id;
+                    self.restore(id);
+                }
+            }
+        } else if event.type_ == a.WM_CHANGE_STATE {
+            // ICCCM 4.1.4: data[0] == IconicState (3) asks to be iconified.
+            if let (Some(index), 3) = (index, data[0]) {
+                self.minimize(index);
             }
         } else if event.type_ == a._NET_CLOSE_WINDOW {
             self.close_window(event.window);
@@ -3036,13 +3450,21 @@ impl Wm {
                 let target = self.clients.iter().position(|c| config::pattern_match(arg.trim_start_matches("class:"), &c.class));
                 if let Some(index) = target {
                     let (id, ws) = (self.clients[index].id, self.clients[index].ws);
-                    if !self.shown(index) && !Self::is_special(ws) {
+                    if self.clients[index].minimized {
+                        self.restore(id);
+                    } else if !self.shown(index) && !Self::is_special(ws) {
                         self.switch_workspace(ws);
                     }
                     self.focus_id(id);
                 }
             }
             "togglereducedmotion" => self.toggle_reduced(),
+            "forcerendererreload" => {
+                if let Some(comp) = &self.comp {
+                    comp.damage_all();
+                }
+                self.redraw = true;
+            }
             "exit" => {
                 eprintln!("ekkisuwm: exit requested");
                 self.running = false;
@@ -3120,7 +3542,9 @@ impl Wm {
                     return Err(format!("no container with id {id}"));
                 };
                 let ws = self.clients[index].ws;
-                if !self.shown(index) && !Self::is_special(ws) {
+                if self.clients[index].minimized {
+                    self.restore(id);
+                } else if !self.shown(index) && !Self::is_special(ws) {
                     self.switch_workspace(ws);
                 }
                 self.focus_id(id);

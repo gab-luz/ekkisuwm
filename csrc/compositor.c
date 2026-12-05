@@ -35,6 +35,28 @@
 #define MAX_LEVELS 6
 #define ZOMBIE_GRACE 0.35
 
+/* Screen-space rectangle, top-left origin; empty when x1 <= x0 or y1 <= y0. */
+typedef struct {
+    float x0, y0, x1, y1;
+} Box;
+
+static Box box_empty(void) { return (Box){1e9f, 1e9f, -1e9f, -1e9f}; }
+static int box_is_empty(Box b) { return b.x1 <= b.x0 || b.y1 <= b.y0; }
+static Box box_rect(float x, float y, float w, float h) { return (Box){x, y, x + w, y + h}; }
+static Box box_union(Box a, Box b) {
+    if (box_is_empty(a)) return b;
+    if (box_is_empty(b)) return a;
+    return (Box){fminf(a.x0, b.x0), fminf(a.y0, b.y0), fmaxf(a.x1, b.x1), fmaxf(a.y1, b.y1)};
+}
+static Box box_meet(Box a, Box b) {
+    return (Box){fmaxf(a.x0, b.x0), fmaxf(a.y0, b.y0), fminf(a.x1, b.x1), fminf(a.y1, b.y1)};
+}
+static int box_hit(Box a, Box b) { return !box_is_empty(box_meet(a, b)); }
+static int box_contains(Box outer, Box in) {
+    return in.x0 >= outer.x0 && in.y0 >= outer.y0 && in.x1 <= outer.x1 && in.y1 <= outer.y1;
+}
+static int box_eq(Box a, Box b) { return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1; }
+
 typedef struct Win {
     Window id;
     int x, y, w, h, bw;
@@ -56,6 +78,13 @@ typedef struct Win {
     int need_rebind;
     int ready;
     int referenced;
+    /* What the last frame drew, for damage tracking. */
+    int last_drawn;
+    int had_item;
+    Box last_box;
+    ekc_item last_item;
+    /* New client pixels, a restack or a rebind since the last frame. */
+    int content_dmg;
 } Win;
 
 typedef struct {
@@ -79,6 +108,8 @@ static struct {
     int gldepth;
     Colormap glcmap;
     int targets_stale;
+    GLuint bg_fbo, bg_tex;
+    int bg_dirty;
     int debug;
     Window cm_owner;
     GLXWindow glxwin;
@@ -110,6 +141,14 @@ static struct {
     GLuint wall_tex;
     int wall_w, wall_h, wall_yinv;
     int dirty;
+    /* Damage: `full` repaints everything; `acc` collects boxes from events
+     * (removed windows) between frames; `dmg` is this frame's scissor. */
+    int full;
+    Box acc;
+    Box dmg;
+    int no_partial;
+    long frames_drawn;
+    double area_drawn;
 } C;
 
 /* ------------------------------------------------------------------ util */
@@ -373,6 +412,7 @@ static void rename_pixmap(Win *w) {
     w->argb = w->depth == 32;
     w->need_rename = 0;
     w->need_rebind = 0;
+    w->content_dmg = 1;
     if (C.debug) fprintf(stderr, "ekc: rename 0x%lx %dx%d+%d+%d tex=%u\n", w->id, w->w, w->h, w->x, w->y, w->tex);
 }
 
@@ -430,6 +470,7 @@ static Win *add_window(Window id, int on_top_of_index) {
 static void remove_window(Win *w) {
     int i = index_of(w);
     if (i < 0) return;
+    if (w->last_drawn) C.acc = box_union(C.acc, w->last_box);
     release_texture(w);
     if (w->damage && !w->destroyed) XDamageDestroy(C.dpy, w->damage);
     memmove(&C.wins[i], &C.wins[i + 1], sizeof(Win *) * (C.nwins - i - 1));
@@ -437,18 +478,40 @@ static void remove_window(Win *w) {
     free(w);
 }
 
+/* The sibling X named is one we don't track (our selection owner, say):
+ * ask the server for the real order and go above the nearest window below
+ * `id` that we do track. Without this, the window would drop to the bottom. */
+static int position_from_server(Window id) {
+    Window r, p, *kids = NULL;
+    unsigned int n = 0;
+    int at = 0;
+    if (!XQueryTree(C.dpy, C.root, &r, &p, &kids, &n)) return 0;
+    int me = -1;
+    for (unsigned int k = 0; k < n; k++)
+        if (kids[k] == id) me = (int)k;
+    for (int k = me - 1; k >= 0 && at == 0; k--) {
+        Win *below = find(kids[k]);
+        if (below) at = index_of(below) + 1;
+    }
+    if (kids) XFree(kids);
+    return at;
+}
+
 static void restack(Win *w, Window above) {
     int i = index_of(w);
     if (i < 0) return;
+    w->content_dmg = 1; /* stacking changed: its area must be recomposed */
     memmove(&C.wins[i], &C.wins[i + 1], sizeof(Win *) * (C.nwins - i - 1));
     C.nwins--;
     int at = 0;
     if (above != None) {
+        at = -1;
         for (int k = 0; k < C.nwins; k++)
             if (C.wins[k]->id == above) {
                 at = k + 1;
                 break;
             }
+        if (at < 0) at = position_from_server(w->id);
     }
     memmove(&C.wins[at + 1], &C.wins[at], sizeof(Win *) * (C.nwins - at));
     C.wins[at] = w;
@@ -467,6 +530,8 @@ static void scan_tree(void) {
 /* ------------------------------------------------------------ wallpaper */
 
 static void load_wallpaper(void) {
+    C.full = 1;
+    C.bg_dirty = 1;
     if (C.wall_glx) {
         glBindTexture(GL_TEXTURE_2D, C.wall_tex);
         glXReleaseTexImageEXT(C.dpy, C.wall_glx, GLX_FRONT_LEFT_EXT);
@@ -534,6 +599,7 @@ static void make_target(GLuint *fbo, GLuint *tex, int w, int h) {
 }
 
 static void make_targets(void) {
+    C.full = 1;
     make_target(&C.scene_fbo, &C.scene_tex, C.sw, C.sh);
     C.lvl_fbo[0] = C.scene_fbo;
     C.lvl_tex[0] = C.scene_tex;
@@ -544,6 +610,8 @@ static void make_targets(void) {
         C.lvl_h[i] = C.sh >> i > 1 ? C.sh >> i : 1;
         make_target(&C.lvl_fbo[i], &C.lvl_tex[i], C.lvl_w[i], C.lvl_h[i]);
     }
+    make_target(&C.bg_fbo, &C.bg_tex, C.lvl_w[1], C.lvl_h[1]);
+    C.bg_dirty = 1;
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
@@ -610,6 +678,9 @@ static void drop_gl_window(void) {
 int ekc_init(char *err, int errlen) {
     memset(&C, 0, sizeof C);
     C.debug = getenv("EKC_DEBUG") != NULL;
+    C.no_partial = getenv("EKC_NO_PARTIAL") != NULL;
+    C.full = 1;
+    C.acc = box_empty();
     C.bg_top = 0xff1e1e2e;
     C.bg_bottom = 0xff11111b;
     C.blur = (ekc_blur){2, 4.0f, 0.012f, 0.95f, 0.9f, 0.17f};
@@ -755,6 +826,8 @@ void ekc_set_background(uint32_t top, uint32_t bottom) {
     C.bg_top = top;
     C.bg_bottom = bottom;
     C.dirty = 1;
+    C.full = 1;
+    C.bg_dirty = 1;
 }
 
 void ekc_set_blur(const ekc_blur *blur) {
@@ -762,6 +835,17 @@ void ekc_set_blur(const ekc_blur *blur) {
     if (C.blur.passes > MAX_LEVELS) C.blur.passes = MAX_LEVELS;
     if (C.blur.passes < 0) C.blur.passes = 0;
     C.dirty = 1;
+    C.full = 1;
+    C.bg_dirty = 1;
+}
+
+void ekc_damage_all(void) { C.full = 1; }
+
+/* Frames that reached the GPU, and the mean share of the screen they redrew. */
+void ekc_stats(long *frames, double *mean_area) {
+    *frames = C.frames_drawn;
+    double screen = (double)C.sw * C.sh;
+    *mean_area = C.frames_drawn && screen > 0 ? C.area_drawn / C.frames_drawn / screen : 0;
 }
 
 /* ------------------------------------------------------------- events */
@@ -781,6 +865,7 @@ int ekc_dispatch(void) {
                     rename_pixmap(w);
                 else
                     w->need_rebind = 1;
+                w->content_dmg = 1;
                 if (w->glx) w->ready = 1;
                 changed = 1;
             }
@@ -981,10 +1066,118 @@ static void blur_behind(float x, float y, float w, float h, float pad) {
     glEnable(GL_BLEND);
 }
 
-static const ekc_item *item_for(const ekc_item *items, int count, Window id) {
-    for (int i = 0; i < count; i++)
-        if (items[i].xid == id) return &items[i];
+/* Scissor to this frame's damage, intersected with the item's clip. */
+static void apply_scissor(const ekc_item *it) {
+    Box b = C.dmg;
+    if (it && it->clip_w > 0) b = box_meet(b, box_rect(it->clip_x, it->clip_y, it->clip_w, it->clip_h));
+    glEnable(GL_SCISSOR_TEST);
+    if (box_is_empty(b)) {
+        glScissor(0, 0, 0, 0);
+        return;
+    }
+    int x0 = (int)floorf(b.x0), y0 = (int)floorf(b.y0), x1 = (int)ceilf(b.x1), y1 = (int)ceilf(b.y1);
+    glScissor(x0, C.sh - y1, x1 - x0, y1 - y0);
+}
+
+/* Items sorted by xid, so each window finds its item in O(log n). */
+static const ekc_item **sorted_items;
+static int sorted_cap;
+
+static int cmp_item(const void *a, const void *b) {
+    Window x = (*(const ekc_item *const *)a)->xid, y = (*(const ekc_item *const *)b)->xid;
+    return x < y ? -1 : x > y;
+}
+
+static void sort_items(const ekc_item *items, int count) {
+    if (count > sorted_cap) {
+        sorted_cap = count * 2;
+        sorted_items = realloc(sorted_items, sizeof *sorted_items * sorted_cap);
+    }
+    for (int i = 0; i < count; i++) sorted_items[i] = &items[i];
+    qsort(sorted_items, count, sizeof *sorted_items, cmp_item);
+}
+
+static const ekc_item *item_for(int count, Window id) {
+    int lo = 0, hi = count - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        Window x = sorted_items[mid]->xid;
+        if (x == id) return sorted_items[mid];
+        if (x < id) lo = mid + 1;
+        else hi = mid - 1;
+    }
     return NULL;
+}
+
+/* Mirror of draw_window's decisions: is it drawn, what can it touch
+ * (`box`, shadow and border included), and what it fully covers (`solid`). */
+static int window_extent(Win *w, const ekc_item *it, Box *box, Box *solid, Box *blur) {
+    *box = *solid = *blur = box_empty();
+    if (w->input_only || (it && it->hidden) || !w->ready || !w->tex) return 0;
+    if ((w->zombie || !w->mapped) && !it) return 0;
+    float x, y, ww, hh, alpha = 1, radius = 0, margin = 2;
+    int opaque = !w->argb;
+    if (it) {
+        x = it->x, y = it->y, ww = it->w, hh = it->h, alpha = it->alpha, radius = it->radius;
+        if (it->opaque) opaque = 1;
+        float sh = it->shadow_range > 0.5f ? it->shadow_range + fmaxf(fabsf(it->shadow_dx), fabsf(it->shadow_dy)) : 0;
+        margin += fmaxf(sh, it->border);
+    } else {
+        x = w->x, y = w->y, ww = w->w + 2 * w->bw, hh = w->h + 2 * w->bw;
+    }
+    if (ww < 1 || hh < 1 || alpha <= 0.001f) return 0;
+    if (x > C.sw || y > C.sh || x + ww < 0 || y + hh < 0) return 0;
+    Box clip = box_rect(-1e8f, -1e8f, 2e8f, 2e8f);
+    if (it && it->clip_w > 0) clip = box_rect(it->clip_x, it->clip_y, it->clip_w, it->clip_h);
+    *box = box_meet(box_rect(x - margin, y - margin, ww + 2 * margin, hh + 2 * margin), clip);
+    if (box_is_empty(*box)) return 0;
+    if (opaque && alpha >= 0.999f) {
+        float in = radius > 0 ? radius : 0;
+        *solid = box_meet(box_rect(x + in, y + in, ww - 2 * in, hh - 2 * in), clip);
+    }
+    int translucent = !opaque || alpha < 0.999f;
+    if (it && it->blur == 1 && translucent && C.blur.passes > 0) {
+        float pad = (float)(C.blur.size * (2 << C.blur.passes));
+        *blur = box_rect(x - pad, y - pad, ww + 2 * pad, hh + 2 * pad);
+    }
+    return 1;
+}
+
+/* Wallpaper (or gradient) over the whole target, scissor permitting. */
+static void draw_background(void) {
+    glDisable(GL_BLEND);
+    use_main();
+    glUniform1i(L.mode, 4);
+    float top[4], bot[4];
+    color4(C.bg_top, top);
+    color4(C.bg_bottom, bot);
+    glUniform4fv(L.c1, 1, top);
+    glUniform4fv(L.c2, 1, bot);
+    glUniform1i(L.hasbg, C.wall_tex != 0);
+    glUniform1i(L.yinv, C.wall_yinv);
+    if (C.wall_tex) glBindTexture(GL_TEXTURE_2D, C.wall_tex);
+    quad_main(0, 0, (float)C.sw, (float)C.sh, 0, 0, (float)C.sw, (float)C.sh);
+    glEnable(GL_BLEND);
+}
+
+/* The blurred background that tiled windows show through (blur mode 2).
+ * Rebuilt only when the wallpaper, colours, blur or screen size change, so
+ * tiled glass costs one texture read per pixel and never chains damage. */
+static void update_bg_blur(void) {
+    if (!C.bg_dirty || C.blur.passes < 1) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, C.scene_fbo);
+    glViewport(0, 0, C.sw, C.sh);
+    glDisable(GL_SCISSOR_TEST);
+    draw_background();
+    glEnable(GL_SCISSOR_TEST);
+    blur_behind(0, 0, (float)C.sw, (float)C.sh, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, C.lvl_fbo[1]);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, C.bg_fbo);
+    glBlitFramebuffer(0, 0, C.lvl_w[1], C.lvl_h[1], 0, 0, C.lvl_w[1], C.lvl_h[1], GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, C.scene_fbo);
+    C.bg_dirty = 0;
+    C.full = 1; /* the scene target was used as scratch */
 }
 
 static void draw_window(Win *w, const ekc_item *it) {
@@ -1009,11 +1202,7 @@ static void draw_window(Win *w, const ekc_item *it) {
     }
     if (ww < 1 || hh < 1 || alpha <= 0.001f) return;
     if (x > C.sw || y > C.sh || x + ww < 0 || y + hh < 0) return;
-    int clip = it && it->clip_w > 0;
-    if (clip) {
-        glEnable(GL_SCISSOR_TEST);
-        glScissor((int)it->clip_x, (int)(C.sh - it->clip_y - it->clip_h), (int)it->clip_w, (int)it->clip_h);
-    }
+    apply_scissor(it);
     use_main();
     glUniform1f(L.radius, radius);
     glUniform1f(L.alpha, alpha);
@@ -1032,15 +1221,12 @@ static void draw_window(Win *w, const ekc_item *it) {
     }
     int translucent = !opaque || alpha < 0.999f;
     if (it && it->blur && translucent && C.blur.passes > 0) {
+        int live = it->blur != 2;
         float pad = (float)(C.blur.size * (2 << C.blur.passes));
-        if (clip) glDisable(GL_SCISSOR_TEST);
-        glEnable(GL_SCISSOR_TEST);
-        blur_behind(x, y, ww, hh, pad);
-        glDisable(GL_SCISSOR_TEST);
-        if (clip) {
+        if (live) {
             glEnable(GL_SCISSOR_TEST);
-            glScissor((int)it->clip_x, (int)(C.sh - it->clip_y - it->clip_h), (int)it->clip_w,
-                      (int)it->clip_h);
+            blur_behind(x, y, ww, hh, pad);
+            apply_scissor(it);
         }
         use_main();
         glUniform1i(L.mode, 3);
@@ -1050,7 +1236,7 @@ static void draw_window(Win *w, const ekc_item *it) {
         glUniform1f(L.bright, C.blur.brightness);
         glUniform1f(L.contrast, C.blur.contrast);
         glUniform1f(L.vibrancy, C.blur.vibrancy);
-        glBindTexture(GL_TEXTURE_2D, C.blur.passes >= 1 ? C.lvl_tex[1] : C.scene_tex);
+        glBindTexture(GL_TEXTURE_2D, live ? (C.blur.passes >= 1 ? C.lvl_tex[1] : C.scene_tex) : C.bg_tex);
         quad_main(x, y, ww, hh, 0, 0, ww, hh);
     }
     glUniform1i(L.mode, 0);
@@ -1072,7 +1258,6 @@ static void draw_window(Win *w, const ekc_item *it) {
         glUniform1f(L.angle, it->border_angle);
         quad_main(x - bw, y - bw, ww + 2 * bw, hh + 2 * bw, bw, bw, ww, hh);
     }
-    if (clip) glDisable(GL_SCISSOR_TEST);
 }
 
 int64_t ekc_frame(const ekc_item *items, int count) {
@@ -1080,44 +1265,102 @@ int64_t ekc_frame(const ekc_item *items, int count) {
     double t0 = now_s();
     if (!L.rect) locs();
     glBindVertexArray(C.vao);
+    update_bg_blur();
+    sort_items(items, count);
+
+    /* ---- damage: what changed since the last frame ---- */
+    static Box *boxes, *solids, *blurs;
+    static const ekc_item **its;
+    static int *drawn, cap;
+    if (C.nwins > cap) {
+        cap = C.nwins * 2;
+        boxes = realloc(boxes, sizeof *boxes * cap);
+        solids = realloc(solids, sizeof *solids * cap);
+        blurs = realloc(blurs, sizeof *blurs * cap);
+        its = realloc(its, sizeof *its * cap);
+        drawn = realloc(drawn, sizeof *drawn * cap);
+    }
+    Box screen = box_rect(0, 0, (float)C.sw, (float)C.sh);
+    Box D = C.acc;
+    C.acc = box_empty();
+    for (int i = 0; i < C.nwins; i++) {
+        Win *w = C.wins[i];
+        const ekc_item *it = w->input_only ? NULL : item_for(count, w->id);
+        its[i] = it;
+        w->referenced = it != NULL;
+        drawn[i] = window_extent(w, it, &boxes[i], &solids[i], &blurs[i]);
+        int changed = w->content_dmg || drawn[i] != w->last_drawn || (it != NULL) != w->had_item ||
+                      (drawn[i] && !box_eq(boxes[i], w->last_box)) ||
+                      (it && memcmp(it, &w->last_item, sizeof *it) != 0);
+        if (changed) {
+            if (w->last_drawn) D = box_union(D, w->last_box);
+            if (drawn[i]) D = box_union(D, boxes[i]);
+        }
+        w->content_dmg = 0;
+        w->last_drawn = drawn[i];
+        w->last_box = boxes[i];
+        w->had_item = it != NULL;
+        if (it) w->last_item = *it;
+    }
+    if (C.full || C.no_partial) D = screen;
+    /* A blurred window samples everything behind it (plus padding): if any
+     * of that is redrawn, all of it must be, or the blur reads stale pixels. */
+    for (int grew = 1; grew && !box_is_empty(D);) {
+        grew = 0;
+        for (int i = 0; i < C.nwins; i++) {
+            if (!drawn[i] || box_is_empty(blurs[i]) || !box_hit(blurs[i], D)) continue;
+            Box u = box_union(D, blurs[i]);
+            if (!box_eq(u, D)) {
+                D = u;
+                grew = 1;
+            }
+        }
+    }
+    D = box_meet(D, screen);
+    C.full = 0;
+
+    if (box_is_empty(D)) {
+        /* Nothing changed on screen: no GL work and no swap. */
+        goto zombies;
+    }
+    C.dmg = D;
+    C.frames_drawn++;
+    C.area_drawn += (double)(D.x1 - D.x0) * (D.y1 - D.y0);
+
+    glBindVertexArray(C.vao);
     glBindFramebuffer(GL_FRAMEBUFFER, C.scene_fbo);
     glViewport(0, 0, C.sw, C.sh);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
-    /* background */
-    glDisable(GL_BLEND);
-    use_main();
-    glUniform1i(L.mode, 4);
-    float top[4], bot[4];
-    color4(C.bg_top, top);
-    color4(C.bg_bottom, bot);
-    glUniform4fv(L.c1, 1, top);
-    glUniform4fv(L.c2, 1, bot);
-    glUniform1i(L.hasbg, C.wall_tex != 0);
-    glUniform1i(L.yinv, C.wall_yinv);
-    if (C.wall_tex) glBindTexture(GL_TEXTURE_2D, C.wall_tex);
-    quad_main(0, 0, (float)C.sw, (float)C.sh, 0, 0, (float)C.sw, (float)C.sh);
-    glEnable(GL_BLEND);
+    /* Occlusion: a window is skipped when one opaque window above it covers
+     * everything of it that lies in the damage. */
+    int bg_covered = 0;
+    for (int j = 0; j < C.nwins && !bg_covered; j++)
+        if (drawn[j] && box_contains(solids[j], D)) bg_covered = 1;
 
-    for (int i = 0; i < C.nwins; i++) C.wins[i]->referenced = 0;
-    for (int i = 0; i < C.nwins; i++) {
-        Win *w = C.wins[i];
-        if (w->input_only) continue;
-        const ekc_item *it = item_for(items, count, w->id);
-        if (it) w->referenced = 1;
-        if (it && it->hidden) continue;
-        if (!w->ready) continue;
-        /* Unmapped/destroyed windows are drawn only while the WM animates them. */
-        if ((w->zombie || !w->mapped) && !it) continue;
-        draw_window(w, it);
+    if (!bg_covered) {
+        apply_scissor(NULL);
+        draw_background();
     }
+
+    for (int i = 0; i < C.nwins; i++) {
+        if (!drawn[i] || !box_hit(boxes[i], D)) continue;
+        Box need = box_meet(boxes[i], D);
+        int hidden = 0;
+        for (int j = i + 1; j < C.nwins && !hidden; j++)
+            if (drawn[j] && box_contains(solids[j], need)) hidden = 1;
+        if (hidden) continue;
+        draw_window(C.wins[i], its[i]);
+    }
+    glDisable(GL_SCISSOR_TEST);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, C.scene_fbo);
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
     glBlitFramebuffer(0, 0, C.sw, C.sh, 0, 0, C.sw, C.sh, GL_COLOR_BUFFER_BIT, GL_NEAREST);
     glXSwapBuffers(C.dpy, C.glxwin);
 
+zombies:;
     /* Free zombies nobody animates any more. */
     double now = now_s();
     for (int i = C.nwins - 1; i >= 0; i--) {
@@ -1171,6 +1414,7 @@ void ekc_suspend(int on) {
             }
         }
         C.dirty = 1;
+        C.full = 1;
     }
     XFlush(C.dpy);
 }

@@ -392,7 +392,7 @@ fn parse_one(text: &str) -> Command {
     if rest.starts_with('[') {
         if let Some(end) = rest.find(']') {
             let criteria = &rest[1..end];
-            for part in criteria.split(|c| c == ' ' || c == ',') {
+            for part in criteria.split([' ', ',']) {
                 if let Some(value) = part.strip_prefix("con_id=") {
                     criteria_id = value.parse::<u32>().ok();
                 }
