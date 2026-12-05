@@ -111,6 +111,8 @@ An honest map of where ekkisuwm stands against Hyprland. ✅ done · 🟡 partia
 | Plugins, gestures, layer rules | ⏳ | |
 | Fullscreen game fast path | ✅ | unredirect + bypass hint |
 
+The full roadmap (features, app and driver compatibility, performance) is in **[TODO.md](TODO.md)**.
+
 ## 📦 Install
 
 Requirements: Rust 1.85+, a C11 compiler, and the X11/GL development headers.
